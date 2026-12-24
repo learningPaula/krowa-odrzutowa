@@ -1,0 +1,2081 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Krowa Odrzutowa</title>
+<!-- aplikacja na ekranie początkowym iPada: cały ekran, własna nazwa i ikona -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Krowa Odrzutowa">
+<link rel="apple-touch-icon" href="game/icon-180.png">
+<link rel="icon" href="game/icon-180.png">
+<link rel="stylesheet" href="game/ui.css">
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<canvas id="view3d" hidden></canvas>
+
+<!-- Warstwa nad obrazem: menu, wskaźniki, komunikaty, przyciski. Wypełnia ją game/ui.js, palce obsługuje game/touch.js. -->
+<div id="ui">
+  <div id="dead" hidden>
+    <div>Koniec życia!</div>
+    <div class="bar"><div id="dead-bar"></div></div>
+    <button id="btn-again" class="big" tabindex="-1">OD NOWA</button>
+  </div>
+  <div id="menu" hidden>
+    <h1>KROWA <span>ODRZUTOWA</span></h1>
+    <button id="btn-start" class="big" tabindex="-1">START</button>
+    <div id="lands"></div>
+  </div>
+  <div id="top">
+    <div id="hud" hidden>
+      <div id="lives" class="panel"><span id="life-icons" class="icons"></span><span id="life-text"></span></div>
+      <div id="tool" class="panel" hidden><span id="tool-icon" class="icons"></span><span id="tool-text"></span></div>
+      <div id="bank" class="panel" hidden><span id="bank-icon" class="icons"></span><span id="bank-text"></span></div>
+    </div>
+    <div id="land-name" class="panel" hidden></div>
+    <div id="tools">
+      <!-- dźwięk na końcu, w rogu: w menu pozostałe znikają, a on nie wskakuje pod palec, który stuka domek drugi raz -->
+      <button id="btn-menu" class="small" tabindex="-1" aria-label="Menu" hidden></button>
+      <button id="btn-restart" class="small" tabindex="-1" aria-label="Od nowa" hidden></button>
+      <button id="btn-sound" class="small" tabindex="-1" aria-label="Dźwięk"></button>
+    </div>
+  </div>
+  <!-- napisy na obrazie 3D; w krainie rysowanej są częścią obrazka -->
+  <div id="boom" hidden>MARS EKSPLODUJE!</div>
+  <div id="home" hidden>
+    <h2>KONIEC PRZYGÓD!</h2>
+    <p>Krowa wróciła z podróży w czasie do domu <span id="home-icon"></span></p>
+    <p>Przeszedłeś wszystkie 7 krain: <span id="home-heroes" class="icons"></span></p>
+  </div>
+  <button id="btn-finish" class="big" tabindex="-1" hidden>MENU</button>
+  <div id="pads" hidden>
+    <div id="pad-left" class="pad"><div id="key-left" class="key"></div><div id="key-right" class="key"></div></div>
+    <div id="pad-right" class="pad"><div id="key-down" class="key"></div><div id="key-up" class="key"></div></div>
+  </div>
+  <div id="foot">
+    <div id="message" class="panel" role="status" hidden></div>
+    <p id="rotate">Obróć ekran, a obraz będzie większy</p>
+    <p id="hint" hidden></p>
+    <p id="info" hidden></p>
+  </div>
+  <!-- przejście do następnej krainy 3D: wir z portalu i następny bohater -->
+  <div id="warp"><canvas id="warp-swirl" width="96" height="96"></canvas><div id="warp-who"><span id="warp-pic"></span><small id="warp-no"></small><b id="warp-name"></b></div></div>
+</div>
+
+<script src="game/icons.js"></script>
+<script>
+"use strict";
+
+// ==========================================================================
+//  Krowa Odrzutowa — platformówka 2D (HTML5 Canvas)
+//  Krainy: 1) krowa  2) krowa grzybowa  3) krowa z jetpackiem
+//          4) kura (kosmos)  5) jaszczurka (dyskoteka)  6) Mars (Sylwester)
+//          7) krowa na dinozaurze (podróż w czasie)
+// ==========================================================================
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = 960, H = 540;          // logiczny rozmiar sceny w jednostkach gry (niezależny od Retiny)
+const TILE = 40;                 // rozmiar kafelka w px
+
+// Ostry obraz w każdym oknie: DPR = ile pikseli ekranu przypada na jednostkę gry, gdy obraz jest największym
+// 16:9 w oknie (ui.css); najwyżej 3, żeby ogromny monitor nie spowalniał gry. Bufor canvasu = (W×DPR) × (H×DPR)
+// w całych pikselach, a draw() skaluje rysowanie do W×H. Rozmiar bierzemy z okna: ukryty w menu canvas ma 0 px.
+// Każda zmiana bufora podbija gfxGeneration, więc cache grafiki wie, że ma się przebudować.
+let DPR = 1, gfxGeneration = 0;
+function applyBackingStore() {
+  const prev = DPR;
+  DPR = Math.min(3, (window.devicePixelRatio || 1) * Math.min(window.innerWidth / W, window.innerHeight / H));
+  if (gfxGeneration === 0 || DPR !== prev) {
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    gfxGeneration++;
+  }
+}
+applyBackingStore();
+window.addEventListener("resize", applyBackingStore);
+// zmiana DPR bez zmiany rozmiaru okna (np. okno przeniesione na inny ekran) nie zawsze daje "resize":
+// pilnuje jej zapytanie o bieżącą rozdzielczość, odnawiane po każdej zmianie
+function watchDpr() {
+  if (!window.matchMedia) return;
+  const mq = window.matchMedia("(resolution: " + (window.devicePixelRatio || 1) + "dppx)");
+  if (mq.addEventListener) mq.addEventListener("change", () => { applyBackingStore(); watchDpr(); }, { once: true });
+}
+watchDpr();
+
+// ==========================================================================
+//  Dźwięk — Web Audio API (generowany proceduralnie, bez plików)
+//  Uruchamiany po pierwszej interakcji (przeglądarki blokują autoplay).
+// ==========================================================================
+const Sound = (() => {
+  let ac = null;         // AudioContext
+  let master = null;     // główna głośność
+  let muted = false;
+  let disco = null;      // uchwyt zapętlonej muzyki bieżącej krainy (każda kraina ma swój motyw)
+
+  function ensure() {
+    if (ac) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+    master = ac.createGain();
+    master.gain.value = 0.35;
+    master.connect(ac.destination);
+  }
+  // zwraca true, gdy to wywołanie odblokowało dźwięk (utworzyło albo wznowiło AudioContext).
+  // Stan inny niż "running" to także "interrupted": iPadOS przerywa dźwięk np. na czas rozmowy
+  function resume() {
+    const fresh = !ac;
+    ensure();
+    if (!ac) return false;
+    if (ac.state !== "running") { wake(); return true; }
+    return fresh;
+  }
+  function wake() { const p = ac.resume(); if (p && p.catch) p.catch(() => {}); }   // bez gestu iPad odmawia: spróbuje następny dotyk
+  // aplikacja w tle: dźwięk (razem z muzyką) staje i rusza dalej po powrocie
+  function sleep() { if (ac && ac.state === "running") ac.suspend(); }
+  function wakeUp() { if (ac && ac.state !== "running") wake(); }
+  // Pojedynczy dźwięk przepada, gdy audio śpi (przed pierwszym gestem, w czasie rozmowy): jego zegar wtedy stoi,
+  // więc wszystkie dźwięki z tego czasu dostałyby tę samą chwilę i po obudzeniu zagrały naraz
+  const silent = () => !ac || muted || ac.state !== "running";
+
+  // bufor białego szumu (do pierdnięcia i eksplozji)
+  let noiseBuf = null;
+  function noise() {
+    if (!noiseBuf) {
+      noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true; return s;
+  }
+
+  // --- pierdnięcie: szum przez pasmowy filtr + opadający ton ---
+  function fart() {
+    if (silent()) return;
+    const t = ac.currentTime;
+    const src = noise();
+    const bp = ac.createBiquadFilter(); bp.type = "bandpass";
+    bp.frequency.setValueAtTime(320, t);
+    bp.frequency.exponentialRampToValueAtTime(90, t + 0.28);
+    bp.Q.value = 6;
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.9, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+    // lekkie "bulgotanie" — modulacja
+    const lfo = ac.createOscillator(); lfo.frequency.value = 18 + Math.random()*10;
+    const lfoG = ac.createGain(); lfoG.gain.value = 60;
+    lfo.connect(lfoG); lfoG.connect(bp.frequency);
+    src.connect(bp); bp.connect(g); g.connect(master);
+    src.start(t); lfo.start(t); src.stop(t + 0.32); lfo.stop(t + 0.32);
+  }
+
+  // --- eksplozja: burst szumu z lowpassem + dudnienie ---
+  function explosion() {
+    if (silent()) return;
+    const t = ac.currentTime;
+    const src = noise();
+    const lp = ac.createBiquadFilter(); lp.type = "lowpass";
+    lp.frequency.setValueAtTime(1800, t);
+    lp.frequency.exponentialRampToValueAtTime(120, t + 1.1);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(1.0, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.3);
+    src.connect(lp); lp.connect(g); g.connect(master);
+    // niski "bum"
+    const o = ac.createOscillator(); o.type = "sine";
+    o.frequency.setValueAtTime(90, t); o.frequency.exponentialRampToValueAtTime(30, t + 0.8);
+    const og = ac.createGain(); og.gain.setValueAtTime(0.9, t); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+    o.connect(og); og.connect(master);
+    src.start(t); o.start(t); src.stop(t + 1.35); o.stop(t + 0.95);
+    cutsceneNodes.push(o, src);
+  }
+
+  // --- czarna dziura: opadający "whoosh" — oscylator i szum ślizgają się w dół (~2 s) ---
+  function whoosh() {
+    if (silent()) return;
+    const t = ac.currentTime;
+    const o = ac.createOscillator(); o.type = "triangle";
+    o.frequency.setValueAtTime(660, t);
+    o.frequency.exponentialRampToValueAtTime(40, t + 1.9);
+    const og = ac.createGain();
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(0.5, t + 0.2);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 2);
+    o.connect(og); og.connect(master);
+    const src = noise();                       // szum "wsysanego" powietrza
+    const bp = ac.createBiquadFilter(); bp.type = "bandpass"; bp.Q.value = 1.5;
+    bp.frequency.setValueAtTime(2400, t);
+    bp.frequency.exponentialRampToValueAtTime(120, t + 1.9);
+    const ng = ac.createGain();
+    ng.gain.setValueAtTime(0.0001, t);
+    ng.gain.exponentialRampToValueAtTime(0.7, t + 0.3);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t + 2);
+    src.connect(bp); bp.connect(ng); ng.connect(master);
+    o.start(t); src.start(t); o.stop(t + 2.05); src.stop(t + 2.05);
+    cutsceneNodes.push(o, src);
+  }
+
+  // eksplozja i whoosh z przerywnika Marsa grają po 1-2 s: trzymamy ich źródła,
+  // żeby R, Esc i nowa gra mogły je od razu uciąć
+  let cutsceneNodes = [];
+  function stopCutscene() {
+    for (const n of cutsceneNodes) { try { n.stop(); } catch (e) {} }
+    cutsceneNodes = [];
+  }
+
+  // --- krótki "blip" (kilof/diament/portal) ---
+  function blip(freq, type = "square", dur = 0.15) {
+    if (silent()) return;
+    const t = ac.currentTime;
+    const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(freq, t);
+    const g = ac.createGain(); g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.4, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.02);
+  }
+  const pickaxe  = () => { blip(660,"square",0.12); setTimeout(()=>blip(990,"square",0.15), 90); };
+  const diamond  = () => { blip(880,"triangle",0.1); setTimeout(()=>blip(1320,"triangle",0.14), 80); };
+  const hurtSfx  = () => blip(160,"sawtooth",0.22);
+  const portal   = () => { blip(440,"sine",0.1); setTimeout(()=>blip(660,"sine",0.1),70); setTimeout(()=>blip(880,"sine",0.18),140); };
+
+  // --- motywy muzyki tła (jeden na krainę) ---
+  // bpm, bassline (Hz), lead (Hz lub null = pauza), drums (true=kick+hi-hat, false=bez perkusji),
+  // bassType/leadType = kształt fali, vol = głośność miksu
+  const THEMES = {
+    // Kraina 1 — spokojna, pastelowa
+    cow:   { bpm: 96,  drums: true,  bassType: "triangle", leadType: "sine",
+             bassline: [98, 98, 130.81, 110],          lead: [392, 493.88, 587.33, 493.88], vol: 0.4 },
+    // Kraina 2 — grzybowa, lekko taneczna
+    mush:  { bpm: 110, drums: true,  bassType: "square",   leadType: "triangle",
+             bassline: [110, 146.83, 130.81, 98],       lead: [440, 587.33, 523.25, 392], vol: 0.4 },
+    // Kraina 3 — kosmiczny lot z jetpackiem
+    jet:   { bpm: 128, drums: true,  bassType: "sawtooth", leadType: "square",
+             bassline: [130.81, 130.81, 174.61, 146.83], lead: [523.25, 659.25, 783.99, 659.25], vol: 0.38 },
+    // Kraina 4 — kosmos, spokojne ambientowe pady
+    space: { bpm: 84,  drums: false, bassType: "sine",     leadType: "sine",
+             bassline: [87.31, 98, 116.54, 98],         lead: [349.23, 440, 523.25, 440], vol: 0.42 },
+    // Kraina 5 — dyskoteka (oryginalny motyw)
+    disco: { bpm: 124, drums: true,  bassType: "sawtooth", leadType: null,
+             bassline: [110, 110, 146.83, 130.81],      lead: null, vol: 0.5 },
+    // Kraina 6 — Mars, sylwestrowa impreza
+    mars:  { bpm: 132, drums: true,  bassType: "square",   leadType: "triangle",
+             bassline: [146.83, 146.83, 196, 174.61],   lead: [587.33, 698.46, 880, 698.46], vol: 0.44 },
+    // Kraina 7 — prehistoryczna, plemienna
+    dino:  { bpm: 100, drums: true,  bassType: "triangle", leadType: "square",
+             bassline: [82.41, 82.41, 110, 98],         lead: [329.63, 392, 440, 392], vol: 0.42 },
+  };
+
+  // startMusic(themeName): zapętlona muzyka tła; zmiana motywu przełącza utwór
+  function startMusic(name) {
+    const th = THEMES[name];
+    if (!ac || muted || !th) return;
+    if (disco && disco.name === name) return;   // ten sam motyw już gra
+    stopMusic();
+    const beat = 60 / th.bpm;
+    const out = ac.createGain(); out.gain.value = th.vol; out.connect(master);
+    disco = { name, out, timer: null, schedule: ac.currentTime + 0.05 };
+
+    function kick(t) {
+      const o = ac.createOscillator(); o.type="sine";
+      o.frequency.setValueAtTime(150,t); o.frequency.exponentialRampToValueAtTime(50,t+0.12);
+      const g=ac.createGain(); g.gain.setValueAtTime(0.9,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.18);
+      o.connect(g); g.connect(out); o.start(t); o.stop(t+0.2);
+    }
+    function hat(t) {
+      const s = noise(); const hp=ac.createBiquadFilter(); hp.type="highpass"; hp.frequency.value=7000;
+      const g=ac.createGain(); g.gain.setValueAtTime(0.22,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.05);
+      s.connect(hp); hp.connect(g); g.connect(out); s.start(t); s.stop(t+0.06);
+    }
+    function bass(t, f) {
+      const o=ac.createOscillator(); o.type=th.bassType; o.frequency.value=f;
+      const lp=ac.createBiquadFilter(); lp.type="lowpass"; lp.frequency.value=600;
+      const g=ac.createGain(); g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.3,t+0.02);
+      g.gain.exponentialRampToValueAtTime(0.001,t+beat*0.9);
+      o.connect(lp); lp.connect(g); g.connect(out); o.start(t); o.stop(t+beat);
+    }
+    function lead(t, f) {
+      if (f == null) return;
+      const o=ac.createOscillator(); o.type=th.leadType; o.frequency.value=f;
+      const g=ac.createGain(); g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.14,t+0.03);
+      g.gain.exponentialRampToValueAtTime(0.001,t+beat*1.8);
+      o.connect(g); g.connect(out); o.start(t); o.stop(t+beat*2);
+    }
+    let step = 0;
+    function fill() {
+      if (!disco) return;
+      while (disco.schedule < ac.currentTime + 0.5) {
+        const t = disco.schedule;
+        if (th.drums) { kick(t); hat(t + beat*0.5); }
+        bass(t, th.bassline[step % th.bassline.length]);
+        if (th.lead && step % 2 === 0) lead(t, th.lead[(step/2) % th.lead.length]);
+        step++;
+        disco.schedule += beat;
+      }
+    }
+    disco.timer = setInterval(fill, 120);
+    fill();
+  }
+  function stopMusic() {
+    if (!disco) return;
+    clearInterval(disco.timer);
+    try { disco.out.disconnect(); } catch (e) {}
+    disco = null;
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    if (muted) { stopMusic(); if (master) master.gain.value = 0; }
+    else if (master) master.gain.value = 0.35;
+    return muted;
+  }
+  const isMuted = () => muted;
+
+  return { resume, sleep, wakeUp, fart, explosion, whoosh, pickaxe, diamond, hurt: hurtSfx, portal, startMusic, stopMusic, toggleMute, isMuted, stopCutscene };
+})();
+
+// --------------------------------------------------------------------------
+//  Typy kafelków (znaki w mapach)
+//    .  puste
+//    #  blok miękki (softHp)
+//    X  blok twardy (hardHp)
+//    D  blok z diamentem (twardość jak teren wokół)
+//    *  diament w powietrzu, zbierany dotykiem (kraina 7)
+//    ^  kolec
+//    P  portal do następnej krainy (krainy 1–5)
+//    S  start gracza
+//    F  żaba (kraina 4)
+//    L  laser (kraina 5)
+//    G  głośnik, dekoracja (kraina 5)
+//    M  patyczak (kraina 6; imiona po kolei z PATYCZAKI)
+//    T  pułapka na myszy (kraina 6): przerywnik i przejście do krainy 7
+//    V  lawa (kraina 7)
+//    R  drapieżny dinozaur (kraina 7)
+//    H  dom, koniec gry (kraina 7)
+//  Kilof nie ma znaku: loadLand() chowa go w losowym bloku krain 1–3.
+//  Kraina w widoku 3D (blocks: true) musi mieć od 45 do 62 kolumn: na tyle wystarcza scenerii wokół niej.
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+//  Definicje krain
+//  type: "cow" (krainy 1–3: kopanie, kilof) lub "action" (krainy 4–7: bez kopania, ↓ = pierdnięcie)
+//  pickaxeLevel = siła kilofa w tej krainie: tyle hp zbiera jedno pierdnięcie z kilofem
+//                 (bez kilofa zawsze 1)
+//  hardHp / softHp = ile pierdnięć bez kilofa trzeba na dany blok
+//  maxLife = liczba żyć; lifeIcon = ikona życia we wskaźniku, pic = bohater na kafelku menu (game/icons.js);
+//  lifeFull = życie w komunikatach; down = co robi ↓ (obrazek przycisku i podpowiedź)
+//  skyGrad = 3 kolory nieba (góra, środek, dół); blockTop / blockBot = gradient bloku miękkiego
+// --------------------------------------------------------------------------
+const LANDS = [
+  {
+    name: "Kraina 1 — Zwykła Krowa",
+    type: "cow",
+    theme: "cow",
+    bg: "hills", grassTop: true, skyGrad: ["#4f9fd6","#8fd0f2","#cdeeff"], blockTop: "#9a6e40", blockBot: "#6b4a28",
+    emoji: "🐄", pic: "cow", down: "dig",
+    pickaxeLevel: 2,
+    softHp: 2, hardHp: 4,
+    maxLife: 3, lifeFull: "🥛", lifeIcon: "milk",
+    blocks: true,                  // tę krainę pokazuje widok 3D (game/voxel/)
+    map: [
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      "................#D#..............................",
+      ".................................................",
+      "............###..................................",
+      ".................................................",
+      "S.................^^..........##........^^....P..",
+      "############..#######....###########..###########",
+      "############..#######....###########..###########",
+      "############..#######....###########..###########",
+    ],
+  },
+  {
+    name: "Kraina 2 — Krowa Grzybowa",
+    type: "cow",
+    theme: "mush",
+    bg: "mush", grassTop: true, skyGrad: ["#7a4fb0","#b57edc","#e0c8f0"], blockTop: "#8a5aa8", blockBot: "#5a3a78",
+    emoji: "🍄", pic: "mush", down: "flip",
+    pickaxeLevel: 3,
+    softHp: 4, hardHp: 8,
+    maxLife: 3, lifeFull: "🥛", lifeIcon: "milk",
+    blocks: true,
+    map: [
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      ".................................................",
+      "..............XDX................................",
+      ".................................................",
+      "..................XXX............................",
+      "...........................XXX...................",
+      "S.......^^.............^^...........^^.........P.",
+      "XXXXXXXX..XXXXXXXXXX..XXXXXX..XXXXXXXXXX..XXXXXXX",
+      "XXXXXXXX..XXXXXXXXXX..XXXXXX..XXXXXXXXXX..XXXXXXX",
+      "XXXXXXXX..XXXXXXXXXX..XXXXXX..XXXXXXXXXX..XXXXXXX",
+      "XXXXXXXX..XXXXXXXXXX..XXXXXX..XXXXXXXXXX..XXXXXXX",
+      "XXXXXXXX..XXXXXXXXXX..XXXXXX..XXXXXXXXXX..XXXXXXX",
+    ],
+  },
+  {
+    name: "Kraina 3 — Krowa z Jetpackiem",
+    type: "cow",
+    theme: "jet",
+    bg: "space", grassTop: false, skyGrad: ["#0a0a2a","#20143a","#3a2a5a"], blockTop: "#4a4a6a", blockBot: "#2a2a3a",
+    emoji: "🚀", pic: "rocket", down: "jet",
+    pickaxeLevel: 4,
+    softHp: 6, hardHp: 12,
+    maxLife: 3, lifeFull: "🥛", lifeIcon: "milk",
+    blocks: true,
+    map: [
+      ".................................................",
+      "....XDX..........................................",
+      "................................XXX..............",
+      "...........XXX...................................",
+      ".................................................",
+      "....XXX..........................................",
+      "................XXX..............................",
+      "...........................XXX...................",
+      "S...^^^......^^^.......^^^........^^^.........P..",
+      "XXXX...XXXXXX...XXXXXXX...XXXXXXXX...XXXXXXXXXXXX",
+      "XXXX...XXXXXX...XXXXXXX...XXXXXXXX...XXXXXXXXXXXX",
+      "XXXX...XXXXXX...XXXXXXX...XXXXXXXX...XXXXXXXXXXXX",
+      "XXXX...XXXXXX...XXXXXXX...XXXXXXXX...XXXXXXXXXXXX",
+      "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    ],
+  },
+  {
+    name: "Kraina 4 — Kura w Kosmosie",
+    type: "action",
+    theme: "space",
+    bg: "space", grassTop: false, skyGrad: ["#05051a","#0a0a2a","#1a1a3a"], blockTop: "#556","blockBot":"#334",
+    emoji: "🐔", pic: "chicken", down: "fart",
+    maxLife: 9, lifeFull: "🥚", lifeIcon: "egg",
+    blocks: true,
+    // Żaby (F) siedzą po bokach i wystrzeliwują język. Dotknięcie = -1 jajko.
+    map: [
+      "................................................",
+      "................................................",
+      "F.............................................F.",
+      "###.........................................###.",
+      "................................................",
+      "...##....................................##.....",
+      "................................................",
+      "F....###.....###.........###.............###...F",
+      "###......................................###.###",
+      "................###.........###.................",
+      "S.....................................^^.......P",
+      "########....########....########....############",
+      "########....########....########....############",
+      "########....########....########....############",
+    ],
+  },
+  {
+    name: "Kraina 5 — Jaszczurka na Dyskotece",
+    type: "action",
+    theme: "disco",
+    bg: "disco", grassTop: false, skyGrad: ["#12002a","#2a0a3a","#12002a"], blockTop: "#5a2a6a", blockBot: "#3a0a4a",
+    emoji: "🦎", pic: "lizard", down: "fart",
+    maxLife: 8, lifeFull: "🟩", lifeIcon: "tail",
+    blocks: true,
+    // Lasery (L) migają i ranią. Głośniki (G) to dekoracja.
+    map: [
+      "................................................",
+      "................................................",
+      "G.....L...........L.............L..............G",
+      "................................................",
+      ".........................L...........L..........",
+      "................................................",
+      "...L......####L.......####.........####.........",
+      "................................................",
+      "G....####........####.........####..........G...",
+      "................................................",
+      "S.....L.......L........L.........L.........^..P.",
+      "################################################",
+      "################################################",
+      "################################################",
+    ],
+  },
+  {
+    name: "Kraina 6 — Mars, Sylwester u Patyczaków",
+    type: "action",
+    theme: "mars",
+    bg: "mars", grassTop: false, skyGrad: ["#1a0505","#2a0a0a","#4a1a1a"], blockTop: "#a5432a", blockBot: "#7a2a1a",
+    emoji: "🕺", pic: "stick", down: "fart",
+    maxLife: 5, lifeFull: "🎇", lifeIcon: "spark",
+    blocks: true,
+    // Patyczaki (M) po kolei: Grażynka, Zbyszek, Gienio, Gienia.
+    // T = pułapka na myszy Zbyszka: dotknij, by uruchomić deszcz chrupków i eksplozję Marsa.
+    map: [
+      "................................................",
+      "................................................",
+      "..................................T.............",
+      ".........................###########............",
+      "................................................",
+      "....................####........................",
+      "................................................",
+      "..........................####..................",
+      "S...M.......M...........M.......M...........^...",
+      "################################################",
+      "################################################",
+      "################################################",
+      "################################################",
+      "################################################",
+    ],
+  },
+  {
+    name: "Kraina 7 — Podróż w Czasie: Dinozaury",
+    type: "action",
+    emoji: "🦕", pic: "dino", down: "fart",
+    maxLife: 3, lifeFull: "🥛", lifeIcon: "milk",
+    blocks: true,
+    theme: "dino",
+    bg: "dino", grassTop: true, skyGrad: ["#5a8a4a","#7aaa5a","#a8d088"], blockTop: "#7a6238", blockBot: "#5a4a2a",
+    // V = lawa (hazard, przeskakuj), R = drapieżny dinozaur (chodzi, rani), H = portal do domu (koniec gry)
+    map: [
+      "................................................",
+      "................................................",
+      "..........*.....................................",
+      ".......................................R........",
+      "...........####.........####........####........",
+      "................................................",
+      ".................R.............R................",
+      "................####..........####..............",
+      "S.....VV........VV.........VV..........VV.....H.",
+      "############..######..#########..###########..##",
+      "############..######..#########..###########..##",
+      "############..######..#########..###########..##",
+      "############..######..#########..###########..##",
+      "############..######..#########..###########..##",
+    ],
+  },
+];
+
+// kolejni patyczacy w krainie 6 (wg kolejności występowania M)
+const PATYCZAKI = ["Grażynka", "Zbyszek wojskowy", "Gienio", "Gienia"];
+
+// --------------------------------------------------------------------------
+//  Stan gry
+// --------------------------------------------------------------------------
+const GRAV = 0.6;
+const MOVE = 4.2;
+const JUMP = 12.5;
+const JETPACK = -0.9;            // przyspieszenie jetpacku (w górę)
+const DIG_REACH = 6;             // kopanie: maks. szczelina (px) między krową a blokiem przed nią (F16)
+const KNOCK_FRAMES = 10, KNOCK_SPEED = 4;   // odrzut po trafieniu: tyle klatek, tyle px na klatkę (F27)
+const JET_HOLD = 8;              // kraina 3: tyle klatek trzymania ↓, zanim ruszy jetpack (F28)
+const RESTART_DELAY = 90;        // klatki od śmierci do automatycznego restartu krainy (D6)
+
+let landIndex = 0;
+let grid = [];                   // 2D tablica obiektów kafelków
+let cols = 0, rows = 0;
+let player = null;
+let spawnPoint = { x: 0, y: 0 };  // start krainy (kafelek S); tu wraca gracz po upadku (F08)
+let hasPickaxe = false;
+let life = 3;                    // aktualne życie (mleko/jajka/ogon/fajerwerki)
+let maxLife = 3;                 // maksymalne życie tej krainy
+let deathTimer = 0;              // klatki od śmierci; przy RESTART_DELAY restart krainy (D6)
+let extraDiamonds = 0;           // zebrane diamenty czekające na uzupełnienie
+let enemies = [];                // żaby, lasery, patyczaki, pułapka...
+let particles = [];
+let pickups = [];                // pływające przedmioty zbierane dotknięciem (D4)
+let pickaxeCell = null;          // {c, r} bloku z ukrytym kilofem (D3); poza krainami krowy null
+let win = false;                 // osiągnięto ekran końcowy
+let ending = "";                 // rodzaj ekranu końcowego: "home" (powrót do domu) albo "" (brak)
+let cutscene = null;             // przerywnik Marsa: null albo { phase: "rain" | "boom" | "blackhole", t }
+const CUT_RAIN = 60, CUT_BOOM = 60, CUT_HOLE = 120;   // długości faz przerywnika (klatki 60 Hz)
+let message = "";
+let messageTimer = 0;
+let gameState = "menu";          // "menu" | "playing"
+let menuSel = 0;                 // wybrana pozycja w menu (0=Start, 1..=krainy)
+
+// --------------------------------------------------------------------------
+//  Haki dla modułów grafiki: zdarzenia gry (fx) i takt aktualizacji (onTick)
+// --------------------------------------------------------------------------
+// szyna zdarzeń: moduły subskrybują onFx(fn), gra woła fx(typ, dane)
+const fxListeners = [];
+function onFx(fn) { fxListeners.push(fn); }
+function fx(type, data) {
+  const d = data || {};
+  for (const fn of fxListeners) fn(type, d);
+}
+// takt: słuchacze onTick biegną raz na każdy stały krok gry (1/60 s), także gdy
+// update() nic nie robi (menu, śmierć, ekran końcowy, eksplozja Marsa)
+const tickListeners = [];
+function onTick(fn) { tickListeners.push(fn); }
+function gameTick() { update(); for (const fn of tickListeners) fn(); }
+
+// --------------------------------------------------------------------------
+//  Wczytanie krainy do siatki obiektów
+// --------------------------------------------------------------------------
+function loadLand(idx) {
+  const land = LANDS[idx];
+  const map = land.map;
+  // F06: wszystkie wiersze mapy mają tę samą długość; krótszych nie dopełniamy
+  for (let r = 0; r < map.length; r++) {
+    if (map[r].length !== map[0].length) {
+      throw new Error(land.name + ": wiersz " + r + " ma długość " + map[r].length + ", oczekiwano " + map[0].length);
+    }
+  }
+  grid = [];
+  rows = map.length;
+  cols = map[0].length;
+  spawnPoint = { x: TILE, y: TILE };            // gdyby mapa nie miała S
+  enemies = [];
+  pickups = [];
+  let patyczakCount = 0;
+
+  for (let r = 0; r < rows; r++) {
+    const row = [];
+    for (let c = 0; c < cols; c++) {
+      const ch = map[r][c];
+      let cell = { type: "empty" };
+      const cx = c * TILE, cy = r * TILE;
+      switch (ch) {
+        case "#": cell = { type: "block", hard: false, hp: land.softHp, item: null }; break;
+        case "X": cell = { type: "block", hard: true,  hp: land.hardHp, item: null }; break;
+        case "D": cell = { type: "block", hard: false, hp: land.softHp, item: "diamond" }; break;
+        case "*": pickups.push({ kind: "diamond", x: cx + 8, y: cy + 8, w: 24, h: 24, taken: false }); break;   // D4: pływający diament
+        case "^": cell = { type: "spike" }; break;
+        case "P": cell = { type: "portal" }; break;
+        case "S": spawnPoint = { x: cx, y: cy }; break;
+        // --- Kraina 4: żaby ---
+        case "F":
+          // żaba przy lewej krawędzi celuje w prawo, przy prawej — w lewo
+          enemies.push({ kind: "frog", x: cx, y: cy, dir: c < cols/2 ? 1 : -1, tongue: 0, phase: (c*7 + r*3) % 90 });
+          break;
+        // --- Kraina 5: lasery i głośniki ---
+        case "L":
+          enemies.push({ kind: "laser", x: cx, y: cy, phase: (c*13 + r*5) % 120 });
+          break;
+        case "G":
+          enemies.push({ kind: "speaker", x: cx, y: cy });
+          break;
+        // --- Kraina 6: patyczaki i pułapka ---
+        case "M":
+          enemies.push({ kind: "patyczak", x: cx, y: cy, name: PATYCZAKI[patyczakCount % PATYCZAKI.length], t: patyczakCount * 20 });
+          patyczakCount++;
+          break;
+        case "T":
+          enemies.push({ kind: "trap", x: cx, y: cy });
+          break;
+        // --- Kraina 7: dinozaury, lawa, portal do domu ---
+        case "V": cell = { type: "lava" }; break;
+        case "R":
+          // drapieżny dinozaur patroluje w poziomie; granice patrolu ustawia setDinoPatrol() po wczytaniu mapy
+          enemies.push({ kind: "dino", x: cx, y: cy, dir: (c % 2 ? 1 : -1) });
+          break;
+        case "H": cell = { type: "home" }; break;
+      }
+      row.push(cell);
+    }
+    grid.push(row);
+  }
+  // D3: blok z diamentem wygląda i kopie się jak teren wokół niego
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cell = grid[r][c];
+      if (cell.type !== "block" || cell.item !== "diamond") continue;
+      cell.hard = diamondIsHard(c, r);
+      cell.hp = cell.hard ? land.hardHp : land.softHp;
+    }
+  }
+  // F13: dinozaury patrolują tylko grunt pod sobą (granice minX / maxX)
+  for (const e of enemies) if (e.kind === "dino") setDinoPatrol(e);
+
+  player = {
+    x: spawnPoint.x, y: spawnPoint.y,
+    w: 30, h: 34,
+    vx: 0, vy: 0,
+    onGround: false,
+    facing: 1,
+    crouch: false,
+    onBack: false,          // kraina 2: przewrócona na plecy
+    digCooldown: 0,
+    invuln: 0,
+    knockT: 0,              // odrzut po trafieniu: ile klatek jeszcze trwa (F27)
+    knockDir: 0,            // kierunek odrzutu: -1 w lewo, 1 w prawo
+    downT: 0,               // ile klatek z rzędu trzymane ↓ (F28)
+    digQueued: false,       // kraina 3: wciśnięcie ↓ czeka na koniec cooldownu kopania
+    jetting: false,         // kraina 3: jetpack daje ciąg w tej klatce
+    fartCd: 0,              // krainy 4-7: cooldown pierdnięcia (F24)
+  };
+  hasPickaxe = false;
+  // D3: kilof w losowym bloku spośród kandydatów (tylko krainy krowy)
+  const cands = pickaxeCandidates(land);
+  pickaxeCell = cands.length > 0 ? cands[Math.floor(Math.random() * cands.length)] : null;
+  if (pickaxeCell) grid[pickaxeCell.r][pickaxeCell.c].item = "pickaxe";
+  extraDiamonds = 0;
+  deathTimer = 0;
+  particles = [];
+  maxLife = land.maxLife;
+  life = maxLife;
+  cutscene = null;
+  fx("landStart", { idx });
+}
+
+// D3: twardość bloku z diamentem = większość stałych sąsiadów (góra, dół, lewo,
+// prawo; inne diamenty się nie liczą); remis albo brak sąsiadów = blok miękki
+function diamondIsHard(c, r) {
+  let hard = 0, soft = 0;
+  for (const [dc, dr] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+    const n = cellAt(c + dc, r + dr);
+    if (!n || n.type !== "block" || n.item === "diamond") continue;
+    if (n.hard) hard++; else soft++;
+  }
+  return hard > soft;
+}
+
+// D3: kandydaci na ukryty kilof (tylko krainy krowy). W każdej kolumnie: najwyższy
+// blok bez przedmiotu, licząc od wiersza gruntu pod S w dół. Pomijamy kolumny
+// bliżej niż 3 od S i od celu (P / H) oraz bloki, nad którymi w kolumnie jest kolec, lawa, portal albo dom.
+// Blok, w którym kilof już leży, dalej jest kandydatem, więc lista się nie zmienia.
+// `land` = kraina, której mapa leży w grid (loadLand() podaje ją, zanim ktoś zmieni landIndex)
+function pickaxeCandidates(land = LANDS[landIndex]) {
+  if (land.type !== "cow") return [];
+  const sCol = Math.floor(spawnPoint.x / TILE), sRow = Math.floor(spawnPoint.y / TILE);
+  let groundRow = sRow + 1;
+  while (groundRow < rows && grid[groundRow][sCol].type !== "block") groundRow++;
+  const goalCols = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (grid[r][c].type === "portal" || grid[r][c].type === "home") goalCols.push(c);
+    }
+  }
+  const free = (cell) => cell.type === "block" && (cell.item === null || cell.item === "pickaxe");
+  const out = [];
+  for (let c = 0; c < cols; c++) {
+    if (Math.abs(c - sCol) < 3 || goalCols.some((gc) => Math.abs(c - gc) < 3)) continue;
+    let r = groundRow;
+    while (r < rows && !free(grid[r][c])) r++;
+    if (r >= rows) continue;
+    // nad kandydatem, w całej kolumnie, nie ma kolca, lawy ani celu (w krainie 3 kolce wiszą nad dołami)
+    let blocked = false;
+    for (let a = 0; a < r; a++) {
+      if (["spike", "lava", "portal", "home"].includes(grid[a][c].type)) blocked = true;
+    }
+    if (blocked) continue;
+    out.push({ c, r });
+  }
+  return out;
+}
+
+// F13: dinozaur chodzi po ciągłym pasie stałych bloków tuż pod sobą (wiersz niżej);
+// ściana w jego własnym wierszu kończy pas wcześniej. Bez gruntu pod sobą stoi w miejscu.
+function setDinoPatrol(e) {
+  const c0 = Math.floor(e.x / TILE), r = Math.floor(e.y / TILE);
+  const walkable = (c) => isSolid(c, r + 1) && !isSolid(c, r);
+  let cL = c0, cR = c0;
+  if (walkable(c0)) {
+    while (walkable(cL - 1)) cL--;
+    while (walkable(cR + 1)) cR++;
+  }
+  e.minX = cL * TILE;
+  e.maxX = cR * TILE;
+}
+
+// powrót na S po upadku: wykopana ziemia pod startem wraca, inaczej krowa spadałaby w tę samą dziurę
+// aż do ostatniego życia. Zdarzenie "restore" mówi widokom, który blok pokazać od nowa
+function restoreSpawnGround() {
+  const land = LANDS[landIndex], c = Math.floor(spawnPoint.x / TILE);
+  for (let r = Math.floor(spawnPoint.y / TILE) + 1; r < rows; r++) {
+    const hard = land.map[r][c] === "X";
+    if (grid[r][c].type !== "empty" || !(hard || land.map[r][c] === "#")) continue;
+    const cell = grid[r][c] = { type: "block", hard, hp: hard ? land.hardHp : land.softHp, item: null };
+    fx("restore", { c, r, cell });
+  }
+}
+
+function resetLevel() {
+  Sound.stopMusic();
+  loadLand(landIndex);
+  updateMusic();
+  setMessage(LANDS[landIndex].name, 120);
+}
+
+// restart krainy: klawisz R albo automatycznie RESTART_DELAY klatek po śmierci (D6);
+// zdarzenie "restart" idzie przed "landStart" z loadLand()
+function restartLevel() {
+  // R przed pierwszą martwą klatką: gałąź śmierci nie zdążyła wysłać "death", więc wysyłamy je tu
+  if (isDead() && deathTimer === 0) fx("death");
+  fx("restart");
+  Sound.stopCutscene();            // R w trakcie przerywnika: eksplozja i whoosh milkną od razu
+  resetLevel();                    // loadLand() zeruje też deathTimer
+}
+
+// rozpocznij grę od wybranej krainy (0-based) z menu
+function startGame(idx) {
+  landIndex = Math.max(0, Math.min(LANDS.length - 1, idx));
+  chosen = null;
+  win = false; ending = ""; cutscene = null;
+  Sound.stopCutscene();
+  gameState = "playing";
+  loadLand(landIndex);
+  updateMusic();
+  setMessage(LANDS[landIndex].name, 150);
+}
+
+// START i kafelki krain. Scena 3D krainy 1 powstaje za menu po kawałku; przy pierwszym uruchomieniu na danym urządzeniu
+// trwa to nawet kilka sekund. Wybór z tego czasu czeka w `chosen`, a update() zaczyna krainę, gdy tylko scena jest gotowa.
+// Inne krainy zaczynają się od razu: ich sceny powstają pod zasłoną (VX.view.changing)
+let chosen = null, chosenFor = 0;
+const LOADING_LIMIT = 8 * 60;    // tyle kroków czekamy najdłużej, potem kraina zaczyna się rysowana na canvasie
+const loading3D = (idx) => idx === 0 && !!LANDS[idx].blocks && typeof VX !== "undefined" && VX.view.loading;
+function chooseLand(idx) {
+  if (loading3D(idx)) { if (chosen === null) chosenFor = 0; chosen = idx; }   // kolejne stuknięcia nie wydłużają czekania
+  else startGame(idx);
+}
+
+function goToMenu() {
+  gameState = "menu";
+  win = false; ending = ""; cutscene = null;
+  Sound.stopMusic(); Sound.stopCutscene();
+}
+
+function setMessage(txt, t) { message = txt; messageTimer = t; }
+
+// --------------------------------------------------------------------------
+//  Input
+// --------------------------------------------------------------------------
+// Klawiatura i przyciski na ekranie (game/ui.js, game/touch.js) mają jedno wejście: pressKey / releaseKey
+const keys = {};
+function pressKey(code) {
+  // globalne: wyciszenie
+  if (code === "KeyM") { const m = Sound.toggleMute(); if (!m) updateMusic(); setMessage(m ? "🔇 Wyciszono" : "🔊 Dźwięk włączony", 60); return; }
+
+  // --- MENU ---
+  if (gameState === "menu") {
+    const items = 1 + LANDS.length;   // "Start" + lista krain
+    if (code === "ArrowUp" || code === "ArrowLeft")    menuSel = (menuSel - 1 + items) % items;
+    if (code === "ArrowDown" || code === "ArrowRight") menuSel = (menuSel + 1) % items;
+    if (code === "Enter" || code === "Space") chooseLand(menuSel === 0 ? 0 : menuSel - 1);
+    return;
+  }
+
+  // --- ROZGRYWKA ---
+  keys[code] = true;
+  if (code === "KeyR") { if (win) { goToMenu(); return; } restartLevel(); }
+  if (code === "Escape" || (win && code === "Enter")) goToMenu();   // bez spacji: skok trzymany na mecie pominąłby ekran końcowy
+}
+function releaseKey(code) { keys[code] = false; }
+function tapKey(code) { pressKey(code); releaseKey(code); }
+
+window.addEventListener("keydown", (e) => {
+  if (e.repeat && ["KeyR", "KeyM", "Enter"].includes(e.code)) return;   // przytrzymany klawisz działa raz
+  if (Sound.resume()) updateMusic();   // ten klawisz odblokował audio: włącz muzykę krainy
+  if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(e.code)) { e.preventDefault(); lastKey = e.code; }
+  pressKey(e.code);
+});
+// Mac nie zgłasza puszczenia klawisza, gdy trzymany jest ⌘ (leży tuż przy spacji), więc razem z ⌘ puszczamy klawisz wciśnięty
+// ostatnio. Trzymany naprawdę zaraz wróci, bo powtarza się sam; strzałka trzymana od dawna już by nie wróciła
+let lastKey = "";
+window.addEventListener("keyup", (e) => { releaseKey(e.code); if (e.key === "Meta") releaseKey(lastKey); });
+// utrata fokusu albo ukrycie karty: keyup trafi do innego okna, więc puszczamy wszystkie klawisze
+function clearKeys() { for (const k in keys) keys[k] = false; }
+window.addEventListener("blur", clearKeys);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { clearKeys(); Sound.sleep(); } else Sound.wakeUp();
+});
+// klik/tap odblokowuje audio i od razu włącza muzykę krainy (np. przed pierwszym klawiszem)
+window.addEventListener("pointerdown", () => { Sound.resume(); updateMusic(); });
+// palec odblokowuje dźwięk dopiero, gdy się podniesie: początku dotyku iPad nie uznaje za gest
+for (const type of ["pointerup", "touchend"]) window.addEventListener(type, () => { if (Sound.resume()) updateMusic(); });
+
+// --------------------------------------------------------------------------
+//  Kolizje z siatką
+// --------------------------------------------------------------------------
+function isSolid(c, r) {
+  if (r < 0) return true;                                                   // sufit nad mapą
+  if (r >= rows || c < 0 || c >= cols) return c < 0 || c >= cols;           // ściany boczne stałe
+  return grid[r][c].type === "block";
+}
+function cellAt(c, r) {
+  if (r < 0 || r >= rows || c < 0 || c >= cols) return null;
+  return grid[r][c];
+}
+
+// Kolizja AABB gracza z blokami, osobno na osi X i Y
+function moveAndCollide() {
+  // X
+  player.x += player.vx;
+  {
+    const top = Math.floor(player.y / TILE);
+    const bottom = Math.floor((player.y + player.h - 1) / TILE);
+    if (player.vx > 0) {
+      const c = Math.floor((player.x + player.w) / TILE);
+      for (let r = top; r <= bottom; r++) if (isSolid(c, r)) { player.x = c * TILE - player.w; player.vx = 0; }
+    } else if (player.vx < 0) {
+      const c = Math.floor(player.x / TILE);
+      for (let r = top; r <= bottom; r++) if (isSolid(c, r)) { player.x = (c + 1) * TILE; player.vx = 0; }
+    }
+  }
+  // Y
+  player.y += player.vy;
+  player.onGround = false;
+  {
+    const left = Math.floor(player.x / TILE);
+    const right = Math.floor((player.x + player.w - 1) / TILE);
+    if (player.vy > 0) {
+      const r = Math.floor((player.y + player.h) / TILE);
+      for (let c = left; c <= right; c++) if (isSolid(c, r)) { player.y = r * TILE - player.h; player.vy = 0; player.onGround = true; }
+    } else if (player.vy < 0) {
+      const r = Math.floor(player.y / TILE);
+      for (let c = left; c <= right; c++) if (isSolid(c, r)) { player.y = (r + 1) * TILE; player.vy = 0; }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+//  Kopanie: pierdnięcie po kucnięciu kopie sąsiedni blok
+// --------------------------------------------------------------------------
+// pierdnięcie spod nóg gracza: chmurka, dźwięk i zdarzenie "fart" (dig() bez celu, ↓ w krainach akcji)
+function fartAtFeet() {
+  const x = player.x + player.w/2, y = player.y + player.h;
+  puff(x, y, "💨");
+  Sound.fart();
+  fx("fart", { x, y });
+}
+
+function dig() {
+  if (player.digCooldown > 0) return;
+  const land = LANDS[landIndex];
+  // blok przed krową na wysokości nóg (najwyżej DIG_REACH px od niej), oraz pod nią
+  const footRow = Math.floor((player.y + player.h - 1) / TILE);
+  // kolumna, w którą krowa wchodzi choćby ułamkiem piksela, jest jeszcze jej własna (F16)
+  const frontCol = player.facing > 0
+    ? Math.ceil((player.x + player.w) / TILE)
+    : Math.floor(player.x / TILE) - 1;
+  // szczelina między krową a bliższą krawędzią kolumny przed nią, tak samo w obie strony (F16)
+  const gap = player.facing > 0
+    ? frontCol * TILE - (player.x + player.w)
+    : player.x - (frontCol + 1) * TILE;
+  const belowRow = Math.floor((player.y + player.h) / TILE);
+  const midCol = Math.floor((player.x + player.w / 2) / TILE);
+
+  const targets = gap <= DIG_REACH
+    ? [ [frontCol, footRow], [midCol, belowRow], [frontCol, footRow+1] ]
+    : [ [midCol, belowRow] ];
+  for (const [c, r] of targets) {
+    const cell = cellAt(c, r);
+    if (cell && cell.type === "block") {
+      const power = hasPickaxe ? land.pickaxeLevel : 1;   // racica = 1, kilof = siła z krainy (D8)
+      cell.hp -= power;
+      fx("dig", { c, r, cell, broke: cell.hp <= 0 });
+      puff(c * TILE + TILE/2, r * TILE + TILE/2, "💨");
+      Sound.fart();
+      player.digCooldown = hasPickaxe ? 8 : 16;
+      if (cell.hp <= 0) {
+        breakBlock(c, r, cell);
+      }
+      return;
+    }
+  }
+  // nic do kopania — i tak pierdnięcie
+  fartAtFeet();
+  player.digCooldown = 12;
+}
+
+function breakBlock(c, r, cell) {
+  const item = cell.item;
+  grid[r][c] = { type: "empty" };
+  fx("break", { c, r, cell, item });
+  puff(c * TILE + TILE/2, r * TILE + TILE/2, "✨");
+  if (item === "pickaxe") {
+    hasPickaxe = true;
+    pickaxeCell = null;                            // kilof znaleziony: nigdzie już nie leży (iskierka D3 znika)
+    Sound.pickaxe();
+    setMessage("⛏️ Znalazłeś kilof! Kopiesz szybciej!", 150);
+  } else if (item === "diamond") {
+    gainDiamond();
+  }
+  if (item) fx("pickup", { item, x: c * TILE + TILE/2, y: r * TILE + TILE/2 });
+}
+
+// diament (wykopany albo zebrany): uzupełnia życie, a przy pełnym chowa się na później
+function gainDiamond() {
+  Sound.diamond();
+  if (life < maxLife) { life = Math.min(maxLife, life + 1); setMessage("💎→🥛 Mleko uzupełnione!", 120); }
+  else { extraDiamonds++; setMessage("💎 Diament schowany na później", 90); }
+}
+
+// --------------------------------------------------------------------------
+//  Cząsteczki / efekty
+// --------------------------------------------------------------------------
+// ruch i starzenie cząsteczek (co klatkę gry, także w przerywniku — chrupki spadają)
+function updateParticles() {
+  for (const p of particles) { p.y += p.vy; p.x += p.dx; p.life--; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function puff(x, y, emoji) {
+  particles.push({ x, y, vy: -0.6, life: 40, emoji, dx: (player.facing||1)*0.3 });
+}
+
+// --------------------------------------------------------------------------
+//  Utrata życia / kolce
+// --------------------------------------------------------------------------
+// reason = komunikat, srcX = środek źródła obrażeń w osi x (wyznacza kierunek odrzutu)
+function hurt(reason, srcX) {
+  if (player.invuln > 0) return;
+  const icon = LANDS[landIndex].lifeFull;
+  const usedDiamond = extraDiamonds > 0;
+  if (usedDiamond) {
+    // schowany diament od razu zastępuje utracone życie (D5)
+    extraDiamonds--;
+    setMessage("💎→" + icon + " Diament uratował życie!", 90);
+  } else {
+    life -= 1;
+    if (life > 0) setMessage((reason || "Ała!") + " " + icon + "-1", 60);   // o ostatnim życiu mówi ekran śmierci (#dead)
+  }
+  Sound.hurt();
+  player.invuln = 70;
+  player.vy = -7;                                    // podskok po trafieniu
+  player.onGround = false;                           // podskok po trafieniu to nie skok: bez zdarzenia "jump"
+  // odrzut od źródła obrażeń (F27); upadek nie podaje srcX, więc nie odpycha
+  if (srcX !== undefined) {
+    player.knockT = KNOCK_FRAMES;
+    player.knockDir = Math.sign(player.x + player.w/2 - srcX) || -player.facing;
+  }
+  fx("hurt", { reason, life, usedDiamond });       // na końcu: słuchacze widzą stan po trafieniu
+}
+
+// --------------------------------------------------------------------------
+//  Update
+// --------------------------------------------------------------------------
+// martwy = życie spadło do 0 (D5: diament z zapasu zastępuje życie już przy trafieniu);
+// gra czeka na restart bez fizyki i bez muzyki (D6)
+function isDead() { return life <= 0; }
+
+function update() {
+  if (gameState === "menu") {
+    if (chosen !== null && (!loading3D(chosen) || ++chosenFor > LOADING_LIMIT)) startGame(chosen);
+    return;
+  }
+  if (typeof VX !== "undefined" && VX.view.changing) return;   // obraz 3D tej krainy jeszcze powstaje: gra czeka pod zasłoną
+  if (win) { Sound.stopMusic(); return; }
+  if (cutscene) {
+    // przerywnik Marsa: gra zamrożona — bez sterowania, fizyki, wrogów i muzyki
+    updateCutscene();
+    return;
+  }
+  if (isDead()) {
+    // koniec życia: fizyka stoi, po RESTART_DELAY klatkach kraina startuje od nowa (D6); R = od razu
+    deathTimer++;
+    if (deathTimer === 1) fx("death");
+    // martwa krowa nie leci, nie kuca i nie leży na plecach: grafika czyta te flagi
+    player.jetting = false; player.crouch = false; player.onBack = false;
+    if (deathTimer >= RESTART_DELAY) { restartLevel(); return; }
+    Sound.stopMusic();
+    return;
+  }
+  const land = LANDS[landIndex];
+
+  // poziomy ruch; w trakcie odrzutu (F27) strzałki nie działają
+  if (player.knockT > 0) { player.vx = player.knockDir * KNOCK_SPEED; player.knockT--; }
+  else if (keys["ArrowLeft"])  { player.vx = -MOVE; player.facing = -1; }
+  else if (keys["ArrowRight"]) { player.vx = MOVE; player.facing = 1; }
+  else player.vx = 0;
+
+  player.crouch = !!keys["ArrowDown"];
+  player.downT = keys["ArrowDown"] ? player.downT + 1 : 0;
+  player.jetting = false;
+
+  // --- mechaniki per kraina ---
+  if (land.type === "action") {
+    // krainy 4-7: bez kopania, klasyczny skok; wciśnięcie ↓ = kucnięcie z pierdnięciem (F24)
+    if ((keys["ArrowUp"] || keys["Space"]) && player.onGround) player.vy = -JUMP;
+    if (player.downT === 1 && player.fartCd === 0) {
+      fartAtFeet();
+      player.fartCd = 12;
+    }
+  } else if (landIndex === 2) {
+    // JETPACK: ↓ trzymane co najmniej JET_HOLD klatek = lot w górę (F28)
+    player.jetting = player.downT >= JET_HOLD;
+    if (player.jetting) {
+      player.vy += JETPACK;
+      if (player.vy < -7) player.vy = -7;
+      if (Math.random() < 0.6) puff(player.x + player.w/2, player.y + player.h, "🔥");
+      fx("jet", { x: player.x + player.w/2, y: player.y + player.h });
+    }
+    // skok normalny wciąż działa
+    if ((keys["ArrowUp"] || keys["Space"]) && player.onGround) player.vy = -JUMP;
+    // kopanie (F28): wciśnięcie ↓, gdy krowa stoi, kolejkuje jedno kopnięcie (od razu albo po cooldownie)
+    if (player.downT === 1 && player.onGround) player.digQueued = true;
+    // wciśnięcie w trakcie cooldownu nie przepada: kopie w pierwszej klatce po cooldownie,
+    // chyba że krowa wcześniej oderwie się od ziemi albo ruszy jetpack
+    if (player.jetting || !player.onGround) player.digQueued = false;
+    if (player.digQueued && player.digCooldown === 0) { player.digQueued = false; dig(); }
+  } else if (landIndex === 1) {
+    // KROWA GRZYBOWA: ↓ przewraca na plecy; na plecach skacze i tym kopie
+    player.onBack = !!keys["ArrowDown"];
+    if (player.onBack) {
+      if (player.onGround) player.vy = -8;   // podskok na grzybie
+      // kopie w szczycie/po podskoku
+      dig();
+    } else if ((keys["ArrowUp"] || keys["Space"]) && player.onGround) {
+      player.vy = -JUMP;
+    }
+  } else {
+    // KRAINA 1: klasyka
+    if ((keys["ArrowUp"] || keys["Space"]) && player.onGround) player.vy = -JUMP;
+    if (keys["ArrowDown"]) dig();
+  }
+
+  // grawitacja
+  player.vy += GRAV;
+  if (player.vy > 16) player.vy = 16;
+
+  // zdarzenia lądowania i wybicia: stan sprzed ruchu kontra stan po ruchu
+  const wasOnGround = player.onGround, vyBefore = player.vy;
+  moveAndCollide();
+  if (!wasOnGround && player.onGround) {
+    fx("land", { vy: vyBefore, x: player.x + player.w/2, y: player.y + player.h });
+  } else if (wasOnGround && !player.onGround && vyBefore < -5) {
+    fx("jump", { vy: vyBefore, x: player.x + player.w/2, y: player.y + player.h });
+  }
+
+  // spadnięcie poza mapę: zawsze kosztuje życie (także w czasie nietykalności), powrót na S (F08)
+  // najpierw powrót na S, potem hurt(): słuchacze zdarzenia "hurt" widzą krowę na mapie
+  if (player.y > rows * TILE + 200) {
+    restoreSpawnGround();
+    player.x = spawnPoint.x; player.y = spawnPoint.y;
+    player.vx = 0; player.knockT = 0;
+    player.invuln = 0;
+    hurt("Spadłeś!");                              // bez srcX, więc bez odrzutu
+    player.vy = 0;                                 // na S bez podskoku po trafieniu
+  }
+
+  // interakcje z kafelkami, na których stoi/przechodzi gracz
+  const footR = Math.floor((player.y + player.h) / TILE);
+  // kolce / lawa (na dole)
+  for (const c of [Math.floor(player.x/TILE), Math.floor((player.x+player.w-1)/TILE)]) {
+    const hx = c * TILE + TILE/2;                  // środek kafelka = źródło odrzutu
+    const cell = cellAt(c, footR);
+    if (cell && cell.type === "spike") { hurt("Kolec!", hx); break; }
+    if (cell && cell.type === "lava")  { hurt("Lawa!", hx); break; }
+    const cell2 = cellAt(c, footR-1);
+    if (cell2 && cell2.type === "spike" && player.y + player.h > (footR-1)*TILE + 10) { hurt("Kolec!", hx); break; }
+    if (cell2 && cell2.type === "lava"  && player.y + player.h > (footR-1)*TILE + 10) { hurt("Lawa!", hx); break; }
+  }
+  // martwy znaczy martwy: po śmiertelnym trafieniu w tej klatce krowa niczego już nie zbiera
+  // i nie wchodzi do portalu ani do domu; od następnej klatki działa gałąź śmierci (D6)
+  if (isDead()) return;
+
+  // D4: pływające diamenty zbierane dotknięciem
+  for (const p of pickups) {
+    if (p.taken || !playerHits(p.x, p.y, p.w, p.h)) continue;
+    p.taken = true;
+    gainDiamond();
+    fx("pickup", { item: "floatingDiamond", x: p.x + p.w/2, y: p.y + p.h/2 });
+  }
+
+  // portal / dom (koniec gry): wystarczy częściowe wejście w kafelek (F06); brama w widoku 3D jest wysoka na trzy kafelki
+  if (playerTouches("portal", 6, LANDS[landIndex].blocks ? 3 : 1)) nextLand();
+  if (playerTouches("home")) { win = true; ending = "home"; Sound.portal(); Sound.stopMusic(); fx("win"); }
+
+  // --- wrogowie, hazardy i postacie krain 4-7 ---
+  updateEnemies();
+
+  // timery
+  if (player.digCooldown > 0) player.digCooldown--;
+  if (player.fartCd > 0) player.fartCd--;
+  if (player.invuln > 0) player.invuln--;
+  if (messageTimer > 0) messageTimer--;
+
+  // cząsteczki
+  updateParticles();
+}
+
+// nachodzenie prostokąta gracza na obszar
+function playerHits(x, y, w, h) {
+  return player.x < x + w && player.x + player.w > x &&
+         player.y < y + h && player.y + player.h > y;
+}
+
+// F06: czy prostokąt gracza pomniejszony o `inset` px z każdej strony nachodzi
+// na którąkolwiek komórkę typu `type` (cele P / H łapią też częściowe wejście).
+// tall: komórka celu sięga na tyle kafelków w górę, ale nie przez blok
+function playerTouches(type, inset = 6, tall = 1) {
+  const x0 = player.x + inset, x1 = player.x + player.w - inset;
+  const y0 = player.y + inset, y1 = player.y + player.h - inset;
+  for (let r = Math.floor(y0 / TILE); r < Math.ceil(y1 / TILE); r++) {
+    for (let c = Math.floor(x0 / TILE); c < Math.ceil(x1 / TILE); c++) {
+      for (let down = 0; down < tall; down++) {
+        const cell = cellAt(c, r + down);
+        if (cell && cell.type === type) return true;
+        if (!cell || cell.type === "block") break;
+      }
+    }
+  }
+  return false;
+}
+
+// D7: wiązka lasera biegnie od soczewki (LASER_LENS_Y px pod górą kafelka emitera)
+// w dół do pierwszego bloku w kolumnie emitera albo do dołu mapy
+const LASER_LENS_Y = 14;
+function laserBeamBottom(e) {
+  const c = Math.floor((e.x + TILE/2) / TILE);
+  for (let r = Math.floor(e.y / TILE); r < rows; r++) {
+    const cell = cellAt(c, r);
+    if (cell && cell.type === "block") return r * TILE;
+  }
+  return rows * TILE;
+}
+function laserBeamRect(e) {
+  return { x: e.x + TILE*0.35, y: e.y + LASER_LENS_Y, w: TILE*0.3,
+           h: Math.max(0, laserBeamBottom(e) - (e.y + LASER_LENS_Y)) };
+}
+
+// --------------------------------------------------------------------------
+//  Wrogowie, hazardy i postacie krain 4-7 (żaby, lasery, patyczaki, pułapka, dinozaury)
+// --------------------------------------------------------------------------
+function updateEnemies() {
+  for (const e of enemies) {
+    if (e.kind === "frog") {
+      // żaba: cyklicznie wysuwa język w stałą stronę e.dir (ku środkowi mapy, ustaloną w loadLand())
+      e.phase++;
+      const cycle = e.phase % 120;
+      e.tongue = cycle < 40 ? (cycle / 40) * (5 * TILE) : (cycle < 60 ? (1 - (cycle-40)/20) * (5*TILE) : 0);
+      if (e.tongue > 0) {
+        // prostokąt języka od pyska żaby w kierunku e.dir
+        const ty = e.y + TILE * 0.55;
+        const tx = e.dir > 0 ? e.x + TILE*0.6 : e.x + TILE*0.4 - e.tongue;
+        // źródło odrzutu = plecy żaby, więc trafienie zawsze odpycha od żaby, także kurę, która w nią weszła (F27)
+        if (playerHits(tx, ty, e.tongue, 8)) hurt("Żaba liznęła!", e.dir > 0 ? e.x : e.x + TILE);
+      }
+    } else if (e.kind === "laser") {
+      // laser: miga; gdy aktywny — pionowa wiązka rani
+      e.phase++;
+      e.on = (e.phase % 100) < 55;
+      if (e.on) {
+        const beam = laserBeamRect(e);
+        if (playerHits(beam.x, beam.y, beam.w, beam.h)) hurt("Laser!", beam.x + beam.w/2);
+      }
+    } else if (e.kind === "patyczak") {
+      // patyczak tańczy w miejscu (dekoracyjny NPC, nie rani)
+      e.t++;
+    } else if (e.kind === "trap") {
+      // pułapka na myszy: dotknięcie uruchamia deszcz chrupków i eksplozję Marsa
+      // martwa krowa (np. po ugryzieniu dinozaura w tej samej klatce) nie uruchamia pułapki
+      if (cutscene === null && !isDead() && playerHits(e.x, e.y, TILE, TILE)) {
+        startCutscene();
+      }
+    } else if (e.kind === "dino") {
+      // drapieżny dinozaur patroluje w poziomie; dotknięcie rani. Bez gruntu do chodzenia
+      // (minX === maxX) stoi w miejscu i nie obraca się co klatkę (F13)
+      if (e.maxX > e.minX) {
+        e.x += e.dir * 1.4;
+        if (e.x < e.minX) { e.x = e.minX; e.dir = 1; }
+        if (e.x > e.maxX) { e.x = e.maxX; e.dir = -1; }
+      }
+      if (playerHits(e.x + 4, e.y, TILE - 8, TILE)) hurt("Dinozaur!", e.x + TILE/2);
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+//  Przerywnik Marsa: deszcz chrupków → eksplozja → czarna dziura → kraina 7
+//  Fazy trwają CUT_RAIN / CUT_BOOM / CUT_HOLE klatek; wejście w fazę = fx("cutscene").
+// --------------------------------------------------------------------------
+function startCutscene() {
+  cutscene = { phase: "rain", t: 0 };
+  setMessage("🪤 Zbyszek uruchomił pułapkę! Deszcz chrupków! 🌽💥", 999);
+  updateMusic();                       // przerywnik = bez muzyki
+  fx("cutscene", { phase: "rain" });
+}
+
+function setCutscenePhase(phase) {
+  cutscene.phase = phase;
+  cutscene.t = 0;
+  if (phase === "boom") Sound.explosion();
+  else if (phase === "blackhole") Sound.whoosh();
+  fx("cutscene", { phase });
+}
+
+// jedna klatka przerywnika (update() woła ją zamiast fizyki)
+function updateCutscene() {
+  cutscene.t++;
+  updateParticles();                   // chrupki spadają we wszystkich fazach
+  if (cutscene.phase === "rain") {
+    spawnCorn(2);
+    if (cutscene.t >= CUT_RAIN) setCutscenePhase("boom");
+  } else if (cutscene.phase === "boom") {
+    if (cutscene.t >= CUT_BOOM) setCutscenePhase("blackhole");
+  } else if (cutscene.t >= CUT_HOLE) {
+    endCutscene();
+  }
+}
+
+// deszcz chrupków: n nowych chrupków w poprzek widocznego ekranu, tuż nad jego górną krawędzią
+function spawnCorn(n) {
+  const { camX, camY } = getCamera();
+  for (let i = 0; i < n; i++) {
+    particles.push({ x: camX + Math.random() * W, y: camY - 12 - Math.random() * 24,
+                     vy: 3 + Math.random() * 3, dx: 0, life: 200, emoji: "🌽" });
+  }
+}
+
+// koniec czarnej dziury: podróż w czasie do krainy 7 (dinozaury)
+function endCutscene() {
+  landIndex = 6;
+  loadLand(6);                         // loadLand() zeruje też cutscene, więc updateMusic() włączy motyw krainy 7
+  Sound.portal();
+  updateMusic();
+  setMessage("⏳ Podróż w czasie do DINOZAURÓW!", 160);
+  fx("cutscene", { phase: "done" });
+  cutscene = null;
+}
+
+// muzyka tła: każda kraina ma własny motyw; gra tylko podczas rozgrywki
+function updateMusic() {
+  if (gameState === "playing" && !win && cutscene === null && !isDead() && LANDS[landIndex].theme) {
+    Sound.startMusic(LANDS[landIndex].theme);
+  } else {
+    Sound.stopMusic();
+  }
+}
+
+function nextLand() {
+  if (landIndex < LANDS.length - 1) {
+    fx("portal", { from: landIndex });
+    landIndex++;
+    loadLand(landIndex);
+    Sound.portal();
+    setMessage("🌀 " + LANDS[landIndex].name, 150);
+  }
+  updateMusic();
+}
+
+// ==========================================================================
+//  Biblioteka grafiki wektorowej (bez emoji) — kształty z gradientami/cieniami
+// ==========================================================================
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function blob(x, y, w, h) { ctx.beginPath(); ctx.ellipse(x,y,w,h,0,0,7); ctx.fill(); }
+const NOW = () => performance.now();
+// stała "losowa" liczba 0..1 dla i-tego elementu: gwiazdy i konfetti nie układają się w linie (F38)
+const scatter = (i, k) => { const v = Math.sin(i * 127.1 + k * 311.7) * 43758.5453; return v - Math.floor(v); };
+// Safari maluje emoji wypełnieniem: z gradientem tła znikają, więc przed emoji ustawiamy zwykły kolor
+const EMOJI_FILL = "#000";
+
+// ---------- TŁA (warstwowe, parallax) ----------
+function drawBackground(land, camX) {
+  const t = NOW()/1000;
+  // niebo — gradient zależny od krainy
+  const g = ctx.createLinearGradient(0,0,0,H);
+  const sk = land.skyGrad;   // każda kraina ma 3 kolory: góra, środek, dół
+  g.addColorStop(0, sk[0]); g.addColorStop(0.55, sk[1]); g.addColorStop(1, sk[2]);
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+  if (land.bg === "hills") {
+    // słońce
+    const sunx=W*0.78, suny=H*0.22;
+    const sg=ctx.createRadialGradient(sunx,suny,8,sunx,suny,150);
+    sg.addColorStop(0,"rgba(255,247,214,.9)"); sg.addColorStop(1,"rgba(255,240,180,0)");
+    ctx.fillStyle=sg; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle="#fff6d0"; ctx.beginPath(); ctx.arc(sunx,suny,32,0,7); ctx.fill();
+    // chmury
+    ctx.fillStyle="rgba(255,255,255,.85)";
+    for (let i=0;i<4;i++){ const cx=((i*260 - camX*0.15 + t*10)%(W+240)+W+240)%(W+240)-120, cy=54+(i%2)*44; puffCloud(cx,cy,1+(i%2)*0.3); }
+    // wzgórza (2 warstwy)
+    for (let layer=0; layer<2; layer++){
+      const off=(camX*(0.25+layer*0.2))%W, base=H*0.6+layer*44, col=layer===0?"#8fc49a":"#6fae7e";
+      ctx.fillStyle=col; ctx.beginPath(); ctx.moveTo(-off-W,H);
+      for (let x=-W;x<=W*2;x+=40){ ctx.lineTo(x-off, base-Math.sin((x+layer*120)/150)*(26+layer*10)); }
+      ctx.lineTo(W*2,H); ctx.closePath(); ctx.fill();
+    }
+  } else if (land.bg === "mush") {
+    // fioletowe wzgórza + grzybki w tle
+    for (let layer=0; layer<2; layer++){
+      const off=(camX*(0.2+layer*0.2))%W, base=H*0.62+layer*40, col=layer===0?"#8a6bb0":"#6b4f96";
+      ctx.fillStyle=col; ctx.beginPath(); ctx.moveTo(-off-W,H);
+      for (let x=-W;x<=W*2;x+=40){ ctx.lineTo(x-off, base-Math.sin((x+layer*100)/140)*(24+layer*8)); }
+      ctx.lineTo(W*2,H); ctx.closePath(); ctx.fill();
+    }
+  } else if (land.bg === "space") {
+    // gwiazdy (parallax) + planeta
+    ctx.fillStyle="rgba(255,255,255,.85)";
+    for (let i=0;i<90;i++){ const sx=((scatter(i,1)*W - camX*0.1)%W+W)%W, sy=scatter(i,2)*H*0.8; const s=(i%3)?1:2; ctx.fillRect(sx,sy,s,s); }
+    const pg=ctx.createRadialGradient(W*0.2-camX*0.05,H*0.28,10,W*0.2-camX*0.05,H*0.28,70);
+    pg.addColorStop(0,"#7fa8ff"); pg.addColorStop(1,"#2a3f7a");
+    ctx.fillStyle=pg; ctx.beginPath(); ctx.arc(W*0.2-camX*0.05,H*0.28,60,0,7); ctx.fill();
+  } else if (land.bg === "disco") {
+    // reflektory dyskoteki
+    const cols2=["#ff2d7e","#2dff8a","#2d8aff","#ffd12d","#c02dff"];
+    for (let i=0;i<5;i++){ ctx.globalAlpha=0.12+0.06*Math.sin(t*2+i); ctx.fillStyle=cols2[i]; ctx.fillRect(i*W/5,0,W/5,H); }
+    ctx.globalAlpha=1;
+    // kula dyskotekowa
+    ctx.fillStyle="#cfe6ff"; ctx.beginPath(); ctx.arc(W/2-camX*0.1,60,22,0,7); ctx.fill();
+    ctx.strokeStyle="rgba(0,0,0,.2)"; for(let a=0;a<6;a++){ctx.beginPath();ctx.moveTo(W/2-camX*0.1-22,50+a*4);ctx.lineTo(W/2-camX*0.1+22,50+a*4);ctx.stroke();}
+  } else if (land.bg === "mars") {
+    // czerwone wydmy + gwiazdy
+    ctx.fillStyle="rgba(255,220,200,.5)";
+    for (let i=0;i<40;i++){ const sx=((scatter(i,3)*W-camX*0.1)%W+W)%W, sy=scatter(i,4)*H*0.5; ctx.fillRect(sx,sy,2,2); }
+    for (let layer=0; layer<2; layer++){
+      const off=(camX*(0.2+layer*0.2))%W, base=H*0.66+layer*40, col=layer===0?"#a5432a":"#7a2a1a";
+      ctx.fillStyle=col; ctx.beginPath(); ctx.moveTo(-off-W,H);
+      for (let x=-W;x<=W*2;x+=50){ ctx.lineTo(x-off, base-Math.sin((x+layer*90)/160)*(20+layer*8)); }
+      ctx.lineTo(W*2,H); ctx.closePath(); ctx.fill();
+    }
+  } else if (land.bg === "dino") {
+    // prehistoryczna dżungla: słońce, wulkany, palmy
+    const sunx=W*0.82, suny=H*0.2;
+    const sg=ctx.createRadialGradient(sunx,suny,10,sunx,suny,140);
+    sg.addColorStop(0,"rgba(255,220,150,.9)"); sg.addColorStop(1,"rgba(255,220,150,0)");
+    ctx.fillStyle=sg; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle="#ffd25a"; ctx.beginPath(); ctx.arc(sunx,suny,38,0,7); ctx.fill();
+    // wulkany
+    for (let i=0;i<3;i++){
+      const bx=(140+i*360-camX*0.3), by=H*0.72;
+      ctx.fillStyle="#7a3320"; ctx.beginPath(); ctx.moveTo(bx-80,by); ctx.lineTo(bx,by-130); ctx.lineTo(bx+80,by); ctx.closePath(); ctx.fill();
+      ctx.fillStyle="#c94a2a"; ctx.beginPath(); ctx.moveTo(bx-22,by-92); ctx.lineTo(bx,by-130); ctx.lineTo(bx+22,by-92); ctx.closePath(); ctx.fill();
+    }
+    // palmy (średni parallax)
+    const off=(camX*0.5)%360;
+    for (let x=-360;x<W+360;x+=360){ palm(x-off+120, H*0.74); }
+  }
+}
+function puffCloud(x,y,s){ ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  [[0,0,24],[28,6,20],[-26,8,18],[6,-12,18]].forEach(([dx,dy,r])=>{ctx.beginPath();ctx.arc(dx,dy,r,0,7);ctx.fill();}); ctx.restore(); }
+function palm(x,y){
+  ctx.strokeStyle="#5a3d24"; ctx.lineWidth=10; ctx.lineCap="round";
+  ctx.beginPath(); ctx.moveTo(x,y); ctx.quadraticCurveTo(x+6,y-50,x-2,y-90); ctx.stroke();
+  ctx.fillStyle="#2f7a35";
+  for (let a=-2;a<=2;a++){ ctx.save(); ctx.translate(x-2,y-90); ctx.rotate(a*0.5); ctx.beginPath(); ctx.ellipse(26,0,30,9,0,0,7); ctx.fill(); ctx.restore(); }
+}
+
+// ---------- BLOKI 3D ----------
+function drawBlock3D(x, y, s, cell, land) {
+  ctx.fillStyle="rgba(0,0,0,.14)"; ctx.fillRect(x+4,y+s-3,s,5);      // cień
+  const dark = cell.hard;
+  const g=ctx.createLinearGradient(x,y,x,y+s);
+  if (dark){ g.addColorStop(0,"#8a8f9a"); g.addColorStop(1,"#4a4f5a"); }
+  else { g.addColorStop(0, land.blockTop); g.addColorStop(1, land.blockBot); }
+  ctx.fillStyle=g; ctx.fillRect(x,y,s,s);
+  ctx.fillStyle="rgba(255,240,200,.25)"; ctx.fillRect(x,y,s,4); ctx.fillRect(x,y,4,s);   // bevel jasny
+  ctx.fillStyle="rgba(0,0,0,.3)"; ctx.fillRect(x,y+s-4,s,4); ctx.fillRect(x+s-4,y,4,s); // bevel ciemny
+  ctx.fillStyle="rgba(0,0,0,.12)";                                                       // tekstura
+  for (let i=0;i<4;i++){ const px=x+6+((Math.floor(x/40)*13+i*29)%(s-12)), py=y+10+((Math.floor(y/40)*17+i*23)%(s-16)); ctx.fillRect(px,py,3,3); }
+  if (land.grassTop && !dark){                                                           // trawa
+    const gg=ctx.createLinearGradient(x,y-6,x,y+10); gg.addColorStop(0,"#6ad24a"); gg.addColorStop(1,"#3f9e2c");
+    ctx.fillStyle=gg; ctx.fillRect(x,y-5,s,11);
+    ctx.fillStyle="#7ee05a"; for (let i=0;i<s;i+=7){ const hh=4+((Math.floor(x/40)*7+i)%4); ctx.fillRect(x+i,y-5-hh,3,hh); }
+  }
+  // pęknięcia jeśli uszkodzony
+  const maxHp = cell.hard ? land.hardHp : land.softHp;
+  if (cell.hp < maxHp) {
+    ctx.strokeStyle="rgba(0,0,0,.5)"; ctx.lineWidth=1.5;
+    ctx.beginPath(); ctx.moveTo(x+6,y+6); ctx.lineTo(x+s-8,y+s-10); ctx.moveTo(x+s-6,y+8); ctx.lineTo(x+10,y+s-6); ctx.stroke();
+  }
+}
+
+// ---------- POSTACIE WEKTOROWE ----------
+// bazowa krowa (używana w krainach 1,2,3,7 z dodatkami)
+function drawCowBody(w, h, t, walk) {
+  // nogi — animacja chodu: przekątny chód (para 1 do przodu, para 2 do tyłu)
+  const wk = walk || 0;                 // faza chodu (rośnie przy ruchu, 0 gdy stoi)
+  const amp = 6;                        // amplituda wymachu stopy
+  ctx.strokeStyle="#2a2622"; ctx.lineWidth=6; ctx.lineCap="round";
+  const legY=h*0.28;
+  // każda noga ma swoją fazę; przekątne poruszają się zgodnie
+  const legs=[{x:-14,ph:0},{x:-4,ph:Math.PI},{x:6,ph:Math.PI},{x:14,ph:0}];
+  legs.forEach(({x:lx,ph})=>{
+    const s=Math.sin(wk+ph);            // -1..1 wychylenie
+    const footX=lx+s*amp;               // stopa przesuwa się w przód/tył
+    const lift=Math.max(0,Math.cos(wk+ph))*4; // uniesienie stopy w fazie zamachu
+    ctx.beginPath(); ctx.moveTo(lx,legY-6); ctx.lineTo(footX,legY+14-lift); ctx.stroke();
+    ctx.fillStyle="#1c1916"; ctx.fillRect(footX-4,legY+13-lift,8,5);
+  });
+  // korpus
+  const bg=ctx.createLinearGradient(0,-h*0.4,0,h*0.3); bg.addColorStop(0,"#ffffff"); bg.addColorStop(1,"#dcd6ca");
+  ctx.fillStyle=bg; roundRect(-w*0.42,-h*0.35,w*0.84,h*0.7,14); ctx.fill();
+  ctx.strokeStyle="#2a2622"; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle="#2a2622"; blob(-9,-5,12,9); blob(11,4,9,7); blob(-1,9,7,5);   // łaty
+  // głowa
+  ctx.save(); ctx.translate(w*0.42,-h*0.1);
+  const hg=ctx.createLinearGradient(0,-14,0,14); hg.addColorStop(0,"#fff"); hg.addColorStop(1,"#e2dccf");
+  ctx.fillStyle=hg; roundRect(-4,-13,26,26,10); ctx.fill(); ctx.strokeStyle="#2a2622"; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle="#f6b8c4"; roundRect(10,0,16,12,6); ctx.fill();                 // pysk
+  ctx.fillStyle="#c98a97"; ctx.beginPath(); ctx.arc(15,6,1.8,0,7); ctx.arc(21,6,1.8,0,7); ctx.fill();
+  ctx.fillStyle="#2a2622"; ctx.beginPath(); ctx.ellipse(-2,-10,5,3.5,-0.5,0,7); ctx.fill(); // ucho
+  ctx.fillStyle="#e8d8a8"; ctx.beginPath(); ctx.moveTo(3,-12); ctx.lineTo(7,-19); ctx.lineTo(10,-12); ctx.fill(); // róg
+  const blink=(Math.sin(t*1.3)>0.96);
+  ctx.fillStyle="#2a2622";
+  if (blink) ctx.fillRect(5,-5,6,1.5);
+  else { ctx.beginPath(); ctx.arc(9,-3,3,0,7); ctx.fill(); ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(10,-4,1,0,7); ctx.fill(); }
+  ctx.restore();
+}
+
+// ---------- HAZARDY / OBIEKTY (wektorowe) ----------
+function drawSpikeVec(x, y, s) {
+  for (let i=0;i<3;i++){
+    const tx=x+i*(s/3);
+    const g=ctx.createLinearGradient(tx,y,tx,y+s); g.addColorStop(0,"#eef2f6"); g.addColorStop(1,"#8a99ab");
+    ctx.fillStyle=g; ctx.beginPath(); ctx.moveTo(tx,y+s); ctx.lineTo(tx+s/6,y+3); ctx.lineTo(tx+s/3,y+s); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle="rgba(0,0,0,.25)"; ctx.lineWidth=1; ctx.stroke();
+  }
+}
+function drawLavaVec(x, y, s, c, t) {
+  const glow=0.5+0.5*Math.sin(t/200+c);
+  const g=ctx.createLinearGradient(x,y+s*0.4,x,y+s); g.addColorStop(0,"#ff8a1e"); g.addColorStop(1,"#a11e0a");
+  ctx.fillStyle=g; ctx.fillRect(x,y+s*0.42,s,s*0.58);
+  ctx.fillStyle="rgba(255,220,120,"+(0.6+glow*0.4)+")"; // gorąca powierzchnia
+  ctx.beginPath(); ctx.moveTo(x,y+s*0.46);
+  for (let i=0;i<=s;i+=6){ ctx.lineTo(x+i, y+s*0.44+Math.sin(t/150+c+i/8)*3); }
+  ctx.lineTo(x+s,y+s*0.55); ctx.lineTo(x,y+s*0.55); ctx.closePath(); ctx.fill();
+  // bąbelki
+  ctx.fillStyle="rgba(255,240,180,"+(0.4+glow*0.4)+")";
+  ctx.beginPath(); ctx.arc(x+s*0.3, y+s*0.7+Math.sin(t/300)*3, 3, 0, 7); ctx.arc(x+s*0.7, y+s*0.8+Math.cos(t/250)*3, 2, 0, 7); ctx.fill();
+}
+function drawPortalVec(x, y, s, t) {
+  const cx=x+s/2, cy=y+s/2, rot=t/300;
+  const gl=ctx.createRadialGradient(cx,cy,2,cx,cy,s*0.6);
+  gl.addColorStop(0,"rgba(180,120,255,.9)"); gl.addColorStop(1,"rgba(120,60,220,0)");
+  ctx.fillStyle=gl; ctx.beginPath(); ctx.arc(cx,cy,s*0.6,0,7); ctx.fill();
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(rot);
+  for (let ring=3; ring>=1; ring--){
+    ctx.strokeStyle="rgba(210,180,255,"+(0.3+ring*0.2)+")"; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.ellipse(0,0,ring*5,ring*7,0,0,7); ctx.stroke();
+  }
+  ctx.fillStyle="#e8d8ff"; ctx.beginPath(); ctx.arc(0,0,4,0,7); ctx.fill();
+  ctx.restore();
+}
+function drawHomeVec(x, y, s, t) {
+  const bob=Math.sin(t/300)*2;
+  ctx.save(); ctx.translate(x+s/2, y+s/2+bob);
+  // ściana
+  ctx.fillStyle="#f2d9a8"; roundRect(-s*0.32,-s*0.05,s*0.64,s*0.4,3); ctx.fill();
+  ctx.strokeStyle="#a5824a"; ctx.lineWidth=2; ctx.stroke();
+  // dach
+  ctx.fillStyle="#c0392b"; ctx.beginPath(); ctx.moveTo(-s*0.4,-s*0.05); ctx.lineTo(0,-s*0.34); ctx.lineTo(s*0.4,-s*0.05); ctx.closePath(); ctx.fill();
+  // drzwi + okno
+  ctx.fillStyle="#7a4a24"; ctx.fillRect(-s*0.06,s*0.1,s*0.14,s*0.25);
+  ctx.fillStyle="#8fd0f2"; ctx.fillRect(-s*0.24,s*0.02,s*0.12,s*0.12);
+  ctx.restore();
+}
+
+// ---------- ZASTĘPCZE ZNACZNIKI (do czasu nowej grafiki) ----------
+// D3: iskierka ✨ nad blokiem z kilofem przez 0,3 s co 2 s, dopóki kilof w nim leży
+function drawPickaxeSparkle() {
+  if (!pickaxeCell || hasPickaxe || NOW() % 2000 >= 300) return;
+  const cell = cellAt(pickaxeCell.c, pickaxeCell.r);
+  if (!cell || cell.type !== "block" || cell.item !== "pickaxe") return;
+  ctx.save();
+  ctx.font = "18px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = EMOJI_FILL;
+  ctx.fillText("✨", pickaxeCell.c * TILE + TILE/2, pickaxeCell.r * TILE + TILE/2);
+  ctx.restore();
+}
+
+// D4: pływający diament 💎 kołysze się o 3 px; po zebraniu znika
+function drawPickups() {
+  ctx.save();
+  ctx.font = "24px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = EMOJI_FILL;
+  for (const p of pickups) {
+    if (!p.taken) ctx.fillText("💎", p.x + p.w/2, p.y + p.h/2 + Math.sin(NOW() / 300) * 3);
+  }
+  ctx.restore();
+}
+
+// ---------- GRACZ (dyspozytor + postacie) ----------
+function drawPlayer() {
+  const px=player.x+player.w/2, py=player.y+player.h/2;
+  // ochrona po trafieniu: mruganie; na ekranie śmierci czas stoi, więc bez niego, inaczej bohater by zniknął
+  const blink=!isDead() && player.invuln>0 && Math.floor(player.invuln/5)%2===0;
+  if (blink) return;
+  const t=NOW();
+  const moving=Math.abs(player.vx)>0.3 && player.onGround;
+  // faza chodu: narasta z prędkością krowy, zamiera gdy stoi/w powietrzu
+  if (player.walkPhase===undefined) player.walkPhase=0;
+  if (moving) player.walkPhase += Math.abs(player.vx)*0.14;
+  const walk = moving ? player.walkPhase : 0;
+  const bob=moving?Math.abs(Math.sin(player.walkPhase))*2.5:Math.sin(t/400)*1;
+
+  // cień pod graczem
+  ctx.save(); ctx.translate(px, player.y+player.h);
+  ctx.fillStyle="rgba(0,0,0,.22)"; ctx.beginPath(); ctx.ellipse(0,2,player.w*0.5,6,0,0,7); ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(px, py+bob);
+  if (player.facing<0) ctx.scale(-1,1);
+  if (landIndex===1 && player.onBack) ctx.rotate(Math.PI);
+
+  if (landIndex===0 || landIndex===1 || landIndex===2 || landIndex===6) {
+    drawCowBody(player.w, player.h, t/1000, walk);
+    // dodatki krainy
+    if (landIndex===1){ // grzyb pod krową
+      ctx.fillStyle="#d64545"; ctx.beginPath(); ctx.ellipse(0,player.h*0.32,player.w*0.32,7,0,Math.PI,0); ctx.fill();
+      ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(-6,player.h*0.3,2,0,7); ctx.arc(6,player.h*0.3,2,0,7); ctx.fill();
+    }
+    if (landIndex===2){ // jetpack + płomień
+      ctx.fillStyle="#8a9099"; roundRect(-player.w*0.5,-6,10,20,3); ctx.fill();
+      if (keys["ArrowDown"]){ ctx.fillStyle="#ff9a2e"; ctx.beginPath(); ctx.moveTo(-player.w*0.5+5,14); ctx.lineTo(-player.w*0.5+1,14+8+Math.random()*6); ctx.lineTo(-player.w*0.5+9,14); ctx.fill(); }
+    }
+  } else if (landIndex===3) {
+    drawChicken(player.w, player.h);
+  } else if (landIndex===4) {
+    drawLizard(player.w, player.h, t/1000);
+  } else if (landIndex===5) {
+    drawStickPlayer(player.w, player.h, t/1000);
+  }
+  ctx.restore();
+
+  // dinozaur pod krową (kraina 7) — rysowany osobno pod postacią
+  if (landIndex===6) drawDinoMount(px, py+bob, t/1000);
+  // jaszczurka: ogon = pasek życia (world coords, po restore)
+  if (landIndex===4) drawLizardTail(px, py+bob);
+}
+
+function drawChicken(w, h) {
+  ctx.strokeStyle="#e8a020"; ctx.lineWidth=4; ctx.lineCap="round";
+  [-6,6].forEach(lx=>{ ctx.beginPath(); ctx.moveTo(lx,h*0.28); ctx.lineTo(lx,h*0.42); ctx.stroke(); });
+  const bg=ctx.createLinearGradient(0,-h*0.35,0,h*0.3); bg.addColorStop(0,"#fff"); bg.addColorStop(1,"#eee");
+  ctx.fillStyle=bg; roundRect(-w*0.36,-h*0.3,w*0.72,h*0.6,16); ctx.fill();
+  ctx.strokeStyle="#c9a86a"; ctx.lineWidth=2; ctx.stroke();
+  // skrzydło
+  ctx.fillStyle="#e8e0d0"; ctx.beginPath(); ctx.ellipse(-4,0,10,14,0.2,0,7); ctx.fill();
+  // głowa
+  ctx.save(); ctx.translate(w*0.3,-h*0.28);
+  ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(0,0,11,0,7); ctx.fill(); ctx.strokeStyle="#c9a86a"; ctx.stroke();
+  ctx.fillStyle="#d64545"; ctx.beginPath(); ctx.arc(-2,-11,3,0,7); ctx.arc(3,-12,3,0,7); ctx.arc(7,-10,3,0,7); ctx.fill(); // grzebień
+  ctx.fillStyle="#f5a623"; ctx.beginPath(); ctx.moveTo(9,-1); ctx.lineTo(20,2); ctx.lineTo(9,5); ctx.fill(); // dziób
+  ctx.fillStyle="#d64545"; ctx.beginPath(); ctx.moveTo(6,4); ctx.lineTo(8,12); ctx.lineTo(11,4); ctx.fill(); // korale
+  ctx.fillStyle="#2a2622"; ctx.beginPath(); ctx.arc(2,-2,2.5,0,7); ctx.fill();
+  ctx.restore();
+}
+
+function drawLizard(w, h, t) {
+  ctx.strokeStyle="#2f9e4a"; ctx.lineWidth=5; ctx.lineCap="round";
+  [-12,-2,8,16].forEach((lx,i)=>{ const sw=Math.sin(t*6+i)*3; ctx.beginPath(); ctx.moveTo(lx,h*0.24); ctx.lineTo(lx+sw,h*0.42); ctx.stroke(); });
+  const bg=ctx.createLinearGradient(0,-h*0.3,0,h*0.3); bg.addColorStop(0,"#5fd06a"); bg.addColorStop(1,"#2f9e4a");
+  ctx.fillStyle=bg; roundRect(-w*0.42,-h*0.28,w*0.84,h*0.56,14); ctx.fill();
+  ctx.strokeStyle="#1f7a35"; ctx.lineWidth=2; ctx.stroke();
+  // grzbietowe kolce
+  ctx.fillStyle="#1f7a35"; for (let i=-3;i<=3;i++){ ctx.beginPath(); ctx.moveTo(i*7,-h*0.28); ctx.lineTo(i*7+4,-h*0.28-6); ctx.lineTo(i*7+8,-h*0.28); ctx.fill(); }
+  // głowa
+  ctx.save(); ctx.translate(w*0.42,-h*0.05);
+  ctx.fillStyle="#5fd06a"; roundRect(-4,-10,22,20,8); ctx.fill(); ctx.strokeStyle="#1f7a35"; ctx.stroke();
+  ctx.fillStyle="#2a2622"; ctx.beginPath(); ctx.arc(8,-4,2.5,0,7); ctx.fill();
+  ctx.fillStyle="#ff5a5a"; ctx.fillRect(16,2,10,2); // język
+  ctx.restore();
+}
+
+function drawStickPlayer(w, h, t) {
+  // patyczak-gracz, bohater krainy 6 (Sylwester na Marsie); tańczy
+  const dance=Math.sin(t*4);
+  ctx.strokeStyle="#7a3fd6"; ctx.lineWidth=4; ctx.lineCap="round";
+  // tułów
+  ctx.beginPath(); ctx.moveTo(0,-h*0.2); ctx.lineTo(0,h*0.15); ctx.stroke();
+  // głowa
+  ctx.fillStyle="#7a3fd6"; ctx.beginPath(); ctx.arc(0,-h*0.3,8,0,7); ctx.fill();
+  // ręce (tańczące)
+  ctx.beginPath(); ctx.moveTo(0,-h*0.1); ctx.lineTo(-12,-h*0.1-dance*8); ctx.moveTo(0,-h*0.1); ctx.lineTo(12,-h*0.1+dance*8); ctx.stroke();
+  // nogi
+  ctx.beginPath(); ctx.moveTo(0,h*0.15); ctx.lineTo(-8,h*0.4); ctx.moveTo(0,h*0.15); ctx.lineTo(8,h*0.4); ctx.stroke();
+}
+
+function drawDinoMount(px, py, t) {
+  // dinozaur (zielony) niosący krowę — rysowany za/pod postacią
+  ctx.save(); ctx.translate(px, py+player.h*0.35);
+  if (player.facing<0) ctx.scale(-1,1);
+  const bg=ctx.createLinearGradient(0,-14,0,14); bg.addColorStop(0,"#6fce5a"); bg.addColorStop(1,"#3f9e2c");
+  ctx.fillStyle=bg;
+  roundRect(-player.w*0.5,-6,player.w,20,10); ctx.fill();
+  // ogon
+  ctx.beginPath(); ctx.moveTo(-player.w*0.5,0); ctx.lineTo(-player.w*0.7,-4); ctx.lineTo(-player.w*0.5,8); ctx.fill();
+  // szyja + głowa
+  ctx.beginPath(); ctx.moveTo(player.w*0.4,-4); ctx.quadraticCurveTo(player.w*0.65,-16,player.w*0.7,-6); ctx.lineTo(player.w*0.55,2); ctx.fill();
+  ctx.fillStyle="#2a2622"; ctx.beginPath(); ctx.arc(player.w*0.62,-8,2,0,7); ctx.fill();
+  // nogi
+  ctx.strokeStyle="#3f9e2c"; ctx.lineWidth=6; ctx.lineCap="round";
+  const sw=Math.sin(t*8)*3;
+  ctx.beginPath(); ctx.moveTo(-8,12); ctx.lineTo(-8+sw,24); ctx.moveTo(10,12); ctx.lineTo(10-sw,24); ctx.stroke();
+  ctx.restore();
+}
+
+// --------------------------------------------------------------------------
+//  Render
+// --------------------------------------------------------------------------
+// kamera: śledzi gracza, przycięta do granic mapy (draw() i deszcz chrupków)
+function getCamera() {
+  const camX = Math.max(0, Math.min(cols*TILE - W, player.x + player.w/2 - W/2));
+  const camY = Math.max(0, Math.min(rows*TILE - H, player.y + player.h/2 - H/2));
+  return { camX, camY };
+}
+
+// klatka: obraz krainy na canvasie, a nad nim menu, wskaźniki i komunikaty w HTML (game/ui.js)
+function draw() {
+  // rysujemy w jednostkach logicznych W×H; skala z zaokrąglonego bufora, więc obraz wypełnia też jego ostatnią linię
+  ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
+  const solid = typeof VX !== "undefined" && VX.view.draw();   // menu i krainy z klocków 3D (game/voxel/)
+  if (!solid && gameState !== "menu") drawWorld();
+  UI.sync();
+}
+
+function drawWorld() {
+
+  const land = LANDS[landIndex];
+  const { camX, camY } = getCamera();
+
+  // tło warstwowe (parallax) — zależne od kamery i krainy
+  drawBackground(land, camX);
+
+  ctx.save();
+  ctx.translate(-camX, -camY);
+
+  // kafelki — wektorowe
+  const tnow = NOW();
+  const c0 = Math.floor(camX / TILE), c1 = Math.min(cols, Math.ceil((camX+W)/TILE)+1);
+  const r0 = Math.floor(camY / TILE), r1 = Math.min(rows, Math.ceil((camY+H)/TILE)+1);
+  for (let r = r0; r < r1; r++) {
+    for (let c = c0; c < c1; c++) {
+      const cell = grid[r][c];
+      const x = c*TILE, y = r*TILE;
+      if (cell.type === "block") {
+        drawBlock3D(x, y, TILE, cell, land);
+      } else if (cell.type === "spike") {
+        drawSpikeVec(x, y, TILE);
+      } else if (cell.type === "lava") {
+        drawLavaVec(x, y, TILE, c, tnow);
+      } else if (cell.type === "home") {
+        drawHomeVec(x, y, TILE, tnow);
+      } else if (cell.type === "portal") {
+        drawPortalVec(x, y, TILE, tnow);
+      }
+    }
+  }
+
+  // zastępcze znaczniki przedmiotów (do czasu nowej grafiki)
+  drawPickaxeSparkle();
+  drawPickups();
+
+  // wrogowie / hazardy
+  drawEnemies();
+
+  // gracz — wektorowy, zależny od krainy
+  drawPlayer();
+  drawPits(c0, c1);
+
+  // cząsteczki (nadal emoji — drobne efekty pyłu/ognia/chrupków)
+  ctx.font = "20px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = EMOJI_FILL;
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life/40);
+    ctx.fillText(p.emoji, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+
+  // przerywnik Marsa: deszcz chrupków → eksplozja → czarna dziura
+  if (cutscene) drawCutscene(camX, camY);
+
+  // ekran zwycięstwa
+  if (win) drawWinScreen();
+}
+
+// Przepaść: kolumny bez dna ciemnieją aż do czerni, od której zaczyna się pasek pod obrazem (ui.css).
+// Bez tego wyglądają na płytkie rowy z dnem w kolorze ziemi, a kosztują życie
+function drawPits(c0, c1) {
+  const top = (rows - 3) * TILE, bottom = rows * TILE;
+  const g = ctx.createLinearGradient(0, top, 0, bottom - 20);   // przy kamerze u góry ostatnich 20 px nie widać
+  g.addColorStop(0, "rgba(11,8,16,0)"); g.addColorStop(1, "#0b0810");
+  ctx.fillStyle = g;
+  const open = (c) => c < c1 && grid[rows - 1][c].type === "empty";
+  for (let c = c0; c < c1; c++) {
+    const from = c;
+    while (open(c)) c++;
+    if (c > from) ctx.fillRect(from * TILE, top, (c - from) * TILE, bottom - top);   // jednym prostokątem: bez szwów między kolumnami
+  }
+}
+
+// ogon jaszczurki: kwadraciki = pasek życia doczepiony za postacią
+function drawLizardTail(px, py) {
+  const dir = -player.facing;             // ogon z tyłu
+  for (let i = 0; i < maxLife; i++) {
+    const seg = i + 1;
+    const x = px + dir * (18 + seg * 9);
+    const y = py + 8 + Math.sin(performance.now()/150 + seg) * 3;
+    ctx.fillStyle = i < life ? "#37e07a" : "#333";
+    ctx.strokeStyle = "#0a5";
+    ctx.fillRect(x - 4, y - 4, 8, 8);
+    ctx.strokeRect(x - 4, y - 4, 8, 8);
+  }
+}
+
+// rysowanie wrogów/hazardów — wektorowe
+function drawEnemies() {
+  const t = NOW();
+  for (const e of enemies) {
+    if (e.kind === "frog") {
+      ctx.save(); ctx.translate(e.x+TILE/2, e.y+TILE/2); if (e.dir<0) ctx.scale(-1,1);
+      // ciało żaby
+      const g=ctx.createLinearGradient(0,-10,0,12); g.addColorStop(0,"#7ed957"); g.addColorStop(1,"#3f9e2c");
+      ctx.fillStyle=g; ctx.beginPath(); ctx.ellipse(0,4,15,11,0,0,7); ctx.fill();
+      // oczy
+      ctx.fillStyle="#7ed957"; ctx.beginPath(); ctx.arc(-6,-8,5,0,7); ctx.arc(6,-8,5,0,7); ctx.fill();
+      ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(-6,-8,2.5,0,7); ctx.arc(6,-8,2.5,0,7); ctx.fill();
+      ctx.fillStyle="#2a2622"; ctx.beginPath(); ctx.arc(-5,-8,1.3,0,7); ctx.arc(7,-8,1.3,0,7); ctx.fill();
+      ctx.restore();
+      if (e.tongue > 0) {
+        const ty=e.y+TILE*0.55, tx=e.dir>0?e.x+TILE*0.6:e.x+TILE*0.4-e.tongue;
+        ctx.fillStyle="#e24a6b"; ctx.fillRect(tx,ty,e.tongue,5);
+        ctx.beginPath(); ctx.arc(e.dir>0?tx+e.tongue:tx, ty+2, 4, 0, 7); ctx.fill();
+      }
+    } else if (e.kind === "laser") {
+      if (e.on) {
+        // zastępczo, do nowej grafiki: wiązka tak długa jak ta, która rani (D7)
+        const len = laserBeamBottom(e) - e.y;
+        const g=ctx.createLinearGradient(e.x,e.y,e.x,e.y+len); g.addColorStop(0,"rgba(255,60,90,.95)"); g.addColorStop(1,"rgba(255,60,90,.5)");
+        ctx.fillStyle="rgba(255,120,150,.35)"; ctx.fillRect(e.x+TILE*0.28,e.y,TILE*0.44,len);
+        ctx.fillStyle=g; ctx.fillRect(e.x+TILE*0.42,e.y,TILE*0.16,len);
+      }
+      // emiter
+      const eg=ctx.createRadialGradient(e.x+TILE/2,e.y,1,e.x+TILE/2,e.y,8);
+      eg.addColorStop(0,"#fff"); eg.addColorStop(1,"#c00");
+      ctx.fillStyle=eg; ctx.beginPath(); ctx.arc(e.x+TILE/2,e.y,6,0,7); ctx.fill();
+    } else if (e.kind === "speaker") {
+      ctx.fillStyle="#222"; roundRect(e.x+6,e.y+4,TILE-12,TILE-8,4); ctx.fill();
+      const boom=1+0.1*Math.sin(t/120);
+      ctx.fillStyle="#555"; ctx.beginPath(); ctx.arc(e.x+TILE/2,e.y+TILE*0.4,7*boom,0,7); ctx.fill();
+      ctx.fillStyle="#888"; ctx.beginPath(); ctx.arc(e.x+TILE/2,e.y+TILE*0.7,4*boom,0,7); ctx.fill();
+    } else if (e.kind === "patyczak") {
+      const bob=Math.sin(e.t/8)*4, dance=Math.sin(e.t/6);
+      ctx.save(); ctx.translate(e.x+TILE/2, e.y+TILE/2+bob);
+      ctx.strokeStyle="#c05fd6"; ctx.lineWidth=3; ctx.lineCap="round";
+      ctx.beginPath(); ctx.moveTo(0,-6); ctx.lineTo(0,10); ctx.stroke();          // tułów
+      ctx.fillStyle="#c05fd6"; ctx.beginPath(); ctx.arc(0,-12,6,0,7); ctx.fill(); // głowa
+      ctx.beginPath(); ctx.moveTo(0,-2); ctx.lineTo(-9,-2-dance*6); ctx.moveTo(0,-2); ctx.lineTo(9,-2+dance*6); ctx.stroke(); // ręce
+      ctx.beginPath(); ctx.moveTo(0,10); ctx.lineTo(-6,20); ctx.moveTo(0,10); ctx.lineTo(6,20); ctx.stroke(); // nogi
+      ctx.restore();
+      ctx.font="11px system-ui"; ctx.fillStyle="#ffe"; ctx.textAlign="center"; ctx.textBaseline="bottom";
+      ctx.fillText(e.name, e.x+TILE/2, e.y-4);
+    } else if (e.kind === "trap") {
+      // pułapka na myszy z kukurydzą
+      ctx.fillStyle="#c9a06a"; roundRect(e.x+8,e.y+TILE*0.5,TILE-16,TILE*0.4,3); ctx.fill();
+      ctx.strokeStyle="#8a6a3a"; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(e.x+TILE/2,e.y+TILE*0.5,TILE*0.3,Math.PI,0); ctx.stroke();
+      ctx.fillStyle="#f5c518"; ctx.beginPath(); ctx.ellipse(e.x+TILE/2,e.y+8,5,9,0,0,7); ctx.fill(); // kukurydza
+    } else if (e.kind === "dino") {
+      ctx.save(); ctx.translate(e.x+TILE/2, e.y+TILE/2); if (e.dir<0) ctx.scale(-1,1);
+      const g=ctx.createLinearGradient(0,-14,0,14); g.addColorStop(0,"#8a5ad0"); g.addColorStop(1,"#5a2fa0"); // T-Rex fioletowy
+      ctx.fillStyle=g;
+      ctx.beginPath(); ctx.ellipse(-2,2,15,12,0,0,7); ctx.fill();                 // korpus
+      ctx.beginPath(); ctx.moveTo(-14,0); ctx.lineTo(-24,6); ctx.lineTo(-14,10); ctx.fill(); // ogon
+      // głowa z paszczą
+      ctx.beginPath(); ctx.moveTo(8,-6); ctx.quadraticCurveTo(20,-10,22,0); ctx.lineTo(10,4); ctx.fill();
+      ctx.fillStyle="#fff"; for (let i=0;i<3;i++){ ctx.beginPath(); ctx.moveTo(14+i*3,2); ctx.lineTo(15+i*3,5); ctx.lineTo(16+i*3,2); ctx.fill(); } // zęby
+      ctx.fillStyle="#ffe14a"; ctx.beginPath(); ctx.arc(15,-4,2,0,7); ctx.fill(); // oko
+      ctx.strokeStyle="#5a2fa0"; ctx.lineWidth=5; ctx.lineCap="round";            // nogi
+      const sw=Math.sin(t/120)*3;
+      ctx.beginPath(); ctx.moveTo(-4,12); ctx.lineTo(-4+sw,22); ctx.moveTo(6,12); ctx.lineTo(6-sw,22); ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
+
+// przerywnik Marsa — rysunek zastępczy (docelowy wygląd dostarczy moduł grafiki)
+//   rain: świat i spadające chrupki rysuje zwykły przebieg draw()
+//   boom: nakładka eksplozji, 💥 i napis, a chrupki nad nimi
+//   blackhole: czarna dziura wciągająca bohaterów
+function drawCutscene(camX, camY) {
+  if (cutscene.phase === "boom") {
+    drawMarsExplosion(cutscene.t + 1);
+    drawCornOnTop(camX, camY);
+  } else if (cutscene.phase === "blackhole") {
+    drawBlackHole(cutscene.t);
+  }
+}
+
+// chrupki nad nakładką eksplozji (świat → ekran: odejmujemy kamerę)
+function drawCornOnTop(camX, camY) {
+  ctx.fillStyle = EMOJI_FILL;
+  ctx.font = "20px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const p of particles) {
+    if (p.emoji !== "🌽") continue;
+    ctx.globalAlpha = Math.min(1, Math.max(0, p.life / 40));
+    ctx.fillText(p.emoji, p.x - camX, p.y - camY);
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "left";
+}
+
+// czarna dziura: ciemny ekran, wirująca spirala i pierścień akrecyjny; bohaterowie krain 1–6
+// i patyczaki krążą do środka, obracają się i maleją, aż znikną (t = klatka fazy, 0..CUT_HOLE)
+function drawBlackHole(t) {
+  const k = Math.min(1, t / CUT_HOLE);           // postęp fazy 0..1
+  const cx = W / 2, cy = H / 2;
+  ctx.fillStyle = "#05020c"; ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  ctx.translate(cx, cy); ctx.rotate(t * 0.05);
+  ctx.strokeStyle = "rgba(150,100,255,.5)"; ctx.lineWidth = 3;   // ramiona spirali
+  for (let arm = 0; arm < 3; arm++) {
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) {
+      const a = arm * Math.PI * 2 / 3 + i * 0.16, r = 16 + i * 7;
+      ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(255,170,70,.9)"; ctx.lineWidth = 6;    // pierścień akrecyjny
+  ctx.beginPath(); ctx.ellipse(0, 0, 120, 40, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#000"; ctx.beginPath(); ctx.arc(0, 0, 30, 0, Math.PI * 2); ctx.fill();   // horyzont zdarzeń
+  ctx.restore();
+  // wciągani: bohaterowie krain 1–6 (emoji) i patyczaki (imiona)
+  const who = LANDS.slice(0, 6).map((l) => l.emoji).concat(PATYCZAKI);
+  const s = 1 - k;                               // skala maleje do zera
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = "#ffe";
+  for (let i = 0; i < who.length && s > 0; i++) {
+    const a = (i / who.length) * Math.PI * 2 + k * 5;   // kąt rośnie, promień maleje → spirala
+    const r = 280 * s;
+    ctx.save();
+    ctx.translate(cx + Math.cos(a) * r, cy + Math.sin(a) * r * 0.6);
+    ctx.rotate(a + t * 0.08);
+    ctx.scale(s, s);
+    ctx.font = i < 6 ? "44px serif" : "bold 20px system-ui";
+    ctx.fillText(who[i], 0, 0);
+    ctx.restore();
+  }
+  ctx.textAlign = "left";
+}
+
+// t = klatka eksplozji (1..CUT_BOOM)
+function drawMarsExplosion(t) {
+  ctx.fillStyle = "rgba(255," + Math.max(0, 200 - t*2) + ",0," + Math.min(0.8, t/40) + ")";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = (40 + t) + "px serif";
+  ctx.fillText("💥", W/2, H/2);
+  ctx.font = "bold 30px system-ui"; ctx.fillStyle = "#fff";
+  ctx.fillText("MARS EKSPLODUJE!", W/2, H*0.3);
+  ctx.textAlign = "left";
+}
+
+function drawWinScreen() {
+  const t = performance.now()/1000;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+  if (ending === "home") {
+    // HAPPY END — powrót do domu z podróży w czasie
+    // niebo z gradientem świtu
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, "#ffd98a"); g.addColorStop(0.6, "#ff9ec4"); g.addColorStop(1, "#8ad0ff");
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+    // konfetti
+    const conf = ["🎉","✨","🎊","⭐","💫"];
+    ctx.fillStyle = EMOJI_FILL; ctx.font = "26px serif";
+    for (let i=0;i<40;i++){
+      const cx = (scatter(i, 5)*W + t*30) % W;
+      const cy = (scatter(i, 6)*H + t*80) % H;
+      ctx.fillText(conf[i % conf.length], cx, cy);
+    }
+    ctx.font = "80px serif";
+    ctx.fillText("🐄🏠", W/2, H*0.4 + Math.sin(t*2)*8);
+    ctx.fillStyle = "#3a1a00"; ctx.font = "bold 40px system-ui";
+    ctx.fillText("KONIEC PRZYGÓD!", W/2, H*0.58);
+    ctx.font = "20px system-ui"; ctx.fillStyle = "#5a2a10";
+    ctx.fillText("Krowa wróciła z podróży w czasie do domu 🏠", W/2, H*0.66);
+    ctx.fillText("Przeszedłeś wszystkie 7 krain: 🐄 🍄 🚀 🐔 🦎 🕺 🦕", W/2, H*0.72);
+    ctx.textAlign = "left"; ctx.textBaseline = "top";
+  }
+}
+
+// --------------------------------------------------------------------------
+//  Pętla gry — stały krok 1/60 s, niezależny od odświeżania ekranu (60/120 Hz)
+// --------------------------------------------------------------------------
+const STEP_MS = 1000 / 60, MAX_STEPS = 5;
+const STEP_SLACK = 2;            // ms tolerancji na drgania znaczników vsync (równy rytm przy 60 Hz)
+let lastTs = null, acc = 0;      // znacznik poprzedniej klatki i czas gry do nadrobienia (ms)
+function loop(ts) {
+  requestAnimationFrame(loop);   // następna klatka zamówiona, zanim cokolwiek zrobimy
+  if (lastTs === null) lastTs = ts;
+  acc += Math.min(250, ts - lastTs); lastTs = ts;
+  let steps = 0;
+  while (acc >= STEP_MS - STEP_SLACK && steps < MAX_STEPS) { gameTick(); acc -= STEP_MS; steps++; }
+  if (acc >= STEP_MS - STEP_SLACK) acc = 0;   // limit kroków: zaległości nie nadrabiamy
+  draw();
+}
+
+// Plik z game/, który nie dotarł (zerwana sieć, niepełna kopia) albo się nie wykonał. Brak pliku zgłasza tylko jego
+// znacznik <script>, więc okno słucha już w fazie przechwytywania (true). Gdy gra jest otwarta z dysku, Safari mówi o nim
+// dopiero po boot(). Błąd w trakcie gry to co innego: o nim decyduje sam widok 3D
+let lostFile = "", booted = false;
+window.addEventListener("error", (e) => {
+  const tag = (e.target && e.target.src) || "", file = tag || e.filename || "";
+  if (lostFile || (booted && !tag) || !/\bgame\/.+\.js/.test(file)) return;
+  lostFile = file;
+  if (booted) drawnOnly();
+}, true);
+// Świat 3D bez któregoś pliku stałby np. bez bohatera albo bez gruntu: do następnego otwarcia grę rysuje wtedy canvas
+function drawnOnly() {
+  if (typeof VX === "undefined") return;
+  if (VX.view) VX.view.fail(new Error("nie wczytał się plik " + lostFile)); else VX.view = { draw: () => false, fail() {} };
+}
+
+// Start gry: woła go ostatni skrypt strony, gdy są już pliki z game/.
+// ?land=N od razu zaczyna daną krainę (podgląd/testy), bez parametru zaczynamy od menu.
+function boot() {
+  // Touch mają też same przeglądarki, więc pytamy o funkcję z game/touch.js. Bez game/ui.css START leży pod ekranem
+  let ready = false;
+  try { ready = !!(Icons && UI && Touch.mode) && getComputedStyle(document.body).position === "fixed"; } catch { }
+  if (!ready) {
+    document.body.textContent = "Gra nie wczytała się do końca. Obok index.html musi być cały folder game/.";
+    document.body.style.cssText = "padding: 30vh 20px 0; text-align: center; font: 600 22px system-ui";
+    const again = document.createElement("button");        // gra na ekranie początkowym iPada nie ma przycisku odświeżania
+    again.textContent = "SPRÓBUJ JESZCZE RAZ"; again.onclick = () => location.reload();
+    again.style.cssText = "display: block; margin: 24px auto; padding: 16px 28px; font: inherit; color: #222; background: #fff";
+    document.body.append(again);
+    return;
+  }
+  if (lostFile || (typeof VX !== "undefined" && !VX.view)) drawnOnly();
+  booted = true;
+  const n = parseInt(new URLSearchParams(location.search).get("land"), 10);
+  if (n >= 1 && n <= LANDS.length) startGame(n - 1);
+  else loadLand(0);                // przygotuj stan, żeby draw/update były bezpieczne
+  requestAnimationFrame(loop);
+}
+</script>
+<script src="game/vendor/three.min.js"></script>
+<script src="game/voxel/core.js"></script>
+<script src="game/voxel/mesher.js"></script>
+<script src="game/voxel/textures.js"></script>
+<script src="game/voxel/brush.js"></script>
+<script src="game/voxel/terrain.js"></script>
+<script src="game/voxel/meadow.js"></script>
+<script src="game/voxel/puppet.js"></script>
+<script src="game/voxel/kit.js"></script>
+<script src="game/voxel/shapes.js"></script>
+<script src="game/voxel/water.js"></script>
+<script src="game/voxel/glow.js"></script>
+<script src="game/voxel/air.js"></script>
+<script src="game/voxel/farm.js"></script>
+<script src="game/voxel/river.js"></script>
+<script src="game/voxel/props.js"></script>
+<script src="game/voxel/hero.js"></script>
+<script src="game/voxel/mush.js"></script>
+<script src="game/voxel/mush-cast.js"></script>
+<script src="game/voxel/jet.js"></script>
+<script src="game/voxel/jet-cast.js"></script>
+<script src="game/voxel/space.js"></script>
+<script src="game/voxel/space-cast.js"></script>
+<script src="game/voxel/disco.js"></script>
+<script src="game/voxel/disco-cast.js"></script>
+<script src="game/voxel/mars.js"></script>
+<script src="game/voxel/mars-cast.js"></script>
+<script src="game/voxel/dino.js"></script>
+<script src="game/voxel/dino-cast.js"></script>
+<script src="game/voxel/fx.js"></script>
+<script src="game/voxel/view.js"></script>
+<script src="game/touch.js"></script>
+<script src="game/ui.js"></script>
+<script>boot();</script>
+</body>
+</html>
